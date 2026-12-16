@@ -514,6 +514,55 @@ def test_image_validator_refuses_a_placeholder_before_loading(monkeypatch):
     sys.modules.pop("sidewalk_ai_api.validator", None)
 
 
+@pytest.mark.parametrize("model_attrs, error", [
+    ({"use_kernels": False}, None),
+    ({"use_kernels": True}, AssertionError),  # transformers ignored the argument
+    ({}, AttributeError),                     # transformers renamed the attribute: fail, don't pass unchecked
+])
+def test_image_validator_loads_the_model_without_hub_kernels(monkeypatch, model_attrs, error):
+    """Since transformers 5.25, from_pretrained replaces the validators' GELUs on a GPU with kernels downloaded from
+    the Hub unless told not to. ImageValidator must pass use_kernels=False and refuse a model that has them on."""
+    loads = []
+
+    class ProcessorPil:
+        pass
+
+    class FakeModel:
+        def to(self, device):
+            return self
+
+    class Processors:
+        @staticmethod
+        def from_pretrained(repo, **kwargs):
+            return ProcessorPil()
+
+    class Models:
+        @staticmethod
+        def from_pretrained(repo, **kwargs):
+            loads.append((repo, kwargs))
+            model = FakeModel()
+            for name, value in model_attrs.items():
+                setattr(model, name, value)
+            return model
+
+    fake_transformers = types.SimpleNamespace(AutoImageProcessor=Processors, AutoModelForImageClassification=Models)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    sys.modules.pop("sidewalk_ai_api.validator", None)
+    validator = importlib.import_module("sidewalk_ai_api.validator")
+    try:
+        if error is None:
+            validator.ImageValidator("curbramp")
+        else:
+            with pytest.raises(error):
+                validator.ImageValidator("curbramp")
+    finally:
+        sys.modules.pop("sidewalk_ai_api.validator", None)
+    entry = model_map.MODEL_MAP["validator_models"]["curbramp"]
+    assert [repo for repo, _ in loads] == [f"projectsidewalk/{entry['model_id']}"]
+    assert loads[0][1]["use_kernels"] is False
+    assert loads[0][1]["revision"] == entry["revision"]
+
+
 def test_download_hf_models_refuses_a_placeholder_before_downloading(monkeypatch):
     """download_hf_models.py checks every revision first: with one placeholder it raises before any download."""
     calls = []
