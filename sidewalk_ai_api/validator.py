@@ -22,7 +22,8 @@ class ImageValidator:
         # trained with PyTorch's own GELU, and the container is offline, so keep the plain PyTorch layers.
         self.model = AutoModelForImageClassification.from_pretrained(
             repo, revision=revision, dtype=torch.float32, use_kernels=False).to(DEVICE)
-        assert not getattr(self.model, "use_kernels", False), "Hub kernels are on; outputs were only compared without"
+        # Read the attribute directly: if a later transformers renames it, this must fail, not pass unchecked.
+        assert not self.model.use_kernels, "Hub kernels are on; outputs were only compared without them"
 
     def validate(self, image):
         inputs = self.image_processor(image, return_tensors="pt").to(DEVICE)
