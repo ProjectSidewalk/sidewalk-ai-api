@@ -1,4 +1,4 @@
-FROM pytorch/pytorch:2.14.1-cuda13.0-cudnn9-runtime
+FROM pytorch/pytorch:2.15.0-cuda13.2-cudnn9-runtime
 
 WORKDIR /app
 

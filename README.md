@@ -11,7 +11,7 @@ This serves as an API implementation of the Project Sidewalk AI models for taggi
 
 - Docker
 
-- NVIDIA GPU drivers, version 580 or newer (the image uses CUDA 13.0), on a Turing or newer GPU
+- NVIDIA GPU drivers, version 580 or newer (the image uses CUDA 13.2), on a Turing or newer GPU
 
 	- If you aren't sure whether you have these, check if the `nvidia-smi` command works
 

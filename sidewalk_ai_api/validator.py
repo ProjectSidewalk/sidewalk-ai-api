@@ -17,8 +17,12 @@ class ImageValidator:
         # transformers falls back to torchvision with only a warning if the PIL class can't load.
         assert type(self.image_processor).__name__.endswith("Pil"), type(self.image_processor).__name__
         # transformers 5 loads weights in the checkpoint's saved precision; keep them float32 to match the inputs.
+        # use_kernels=False: since transformers 5.25, from_pretrained by default replaces some layers on a GPU (for
+        # this model, every GELU) with compiled kernels it downloads from the HuggingFace Hub at load. The models were
+        # trained with PyTorch's own GELU, and the container is offline, so keep the plain PyTorch layers.
         self.model = AutoModelForImageClassification.from_pretrained(
-            repo, revision=revision, dtype=torch.float32).to(DEVICE)
+            repo, revision=revision, dtype=torch.float32, use_kernels=False).to(DEVICE)
+        assert not getattr(self.model, "use_kernels", False), "Hub kernels are on; outputs were only compared without"
 
     def validate(self, image):
         inputs = self.image_processor(image, return_tensors="pt").to(DEVICE)
