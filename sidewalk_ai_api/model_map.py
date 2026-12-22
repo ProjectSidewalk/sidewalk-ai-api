@@ -32,6 +32,22 @@ HUB_ACCURACY_MAP = "confidence_precision_map.json"
 HOLD_BACK_CAP = 0.9199
 
 
+# Two optional keys of a validator entry, so far used only by nosidewalk (sidewalk-validator-ai#42):
+#   members  subfolders of the repo that each hold one model. They are served as one validator that gives the median
+#            member's answer (validator.ImageValidator). Without it the repo's root holds the one model.
+#   crop     "whole_view": the validator sees the whole 90 degree view instead of the depth-sized crop.
+
+
+def validator_files(entry):
+    """The repo files a validator loads: the preprocessor's settings at the root, then each model's config and weights.
+
+    >>> validator_files({"members": ["fold0"]})
+    ['preprocessor_config.json', 'fold0/config.json', 'fold0/model.safetensors']
+    """
+    folders = [f"{m}/" for m in entry["members"]] if "members" in entry else [""]
+    return ["preprocessor_config.json"] + [f"{d}{name}" for d in folders for name in ("config.json", "model.safetensors")]
+
+
 def accuracy_map_sha256(path):
     """SHA-256 hex digest of a map file, as recorded in MODEL_MAP's ``accuracy_map_sha256``."""
     with open(path, "rb") as f:
@@ -119,6 +135,14 @@ MODEL_MAP = {
             "training_date": "10-21-2026",
             "revision": "ca7167d9ae145e10db9eaef64b425f2abad40d8a",
             "accuracy_map_sha256": "8dc1f8309df13041bb6e027b720d41a2e0baa9491fb4e123c5e45c584dafbf26"
+        },
+        "nosidewalk": {
+            "model_id": "sidewalk-validator-ai-nosidewalk",
+            "training_date": "11-12-2026",
+            "revision": PLACEHOLDER_REVISION,
+            "accuracy_map_sha256": "1ebaa2d88acbe285b5ae363a12dab219e47d32457f09a74923d7491b2f0623d5",
+            "members": ["fold0", "fold1", "fold2", "fold3", "fold4"],
+            "crop": "whole_view"
         }
     }
 }

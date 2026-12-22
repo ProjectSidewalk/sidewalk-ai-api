@@ -284,7 +284,7 @@ def main():
     maps = None
     if args.maps_dir and os.path.isdir(args.maps_dir):
         maps = {t: json.load(open(os.path.join(args.maps_dir, f"{t}.json")))
-                for t in ("crosswalk", "curbramp", "nocurbramp", "obstacle", "surfaceproblem")}
+                for t in MODEL_MAP["validator_models"]}
     elif args.maps_dir:
         print(f"WARNING: {args.maps_dir} not found; the served map is not checked against this checkout")
 

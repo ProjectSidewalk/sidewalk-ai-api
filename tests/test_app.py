@@ -553,6 +553,12 @@ def test_image_validator_loads_the_model_without_hub_kernels(monkeypatch, model_
     try:
         if error is None:
             validator.ImageValidator("curbramp")
+            monkeypatch.setitem(model_map.MODEL_MAP["validator_models"]["nosidewalk"], "revision", "a" * 40)
+            ensemble = validator.ImageValidator("nosidewalk")
+            assert len(ensemble.models) == 5
+            assert [k["subfolder"] for _, k in loads[1:]] == [f"fold{i}" for i in range(5)]
+            assert all(k["use_kernels"] is False and k["revision"] == "a" * 40 for _, k in loads[1:])
+            del loads[1:]
         else:
             with pytest.raises(error):
                 validator.ImageValidator("curbramp")
@@ -562,6 +568,74 @@ def test_image_validator_loads_the_model_without_hub_kernels(monkeypatch, model_
     assert [repo for repo, _ in loads] == [f"projectsidewalk/{entry['model_id']}"]
     assert loads[0][1]["use_kernels"] is False
     assert loads[0][1]["revision"] == entry["revision"]
+
+
+def fake_model(margin):
+    """A model whose "incorrect" logit is ``margin`` above its "correct" one, whatever the image."""
+    def model(**inputs):
+        return types.SimpleNamespace(logits=main.torch.tensor([[0.0, margin]]))
+    model.config = types.SimpleNamespace(id2label={0: "correct", 1: "incorrect"})
+    return model
+
+
+def test_an_ensemble_answers_with_its_median_member(monkeypatch):
+    """The verdict, score and map score are the middle member's, so its accuracy clears a gate exactly when at least 3
+    of 5 members' do, at any gate (NoSidewalk's rule, sidewalk-validator-ai#42)."""
+    monkeypatch.setitem(sys.modules, "transformers",
+                        types.SimpleNamespace(AutoImageProcessor=None, AutoModelForImageClassification=None))
+    sys.modules.pop("sidewalk_ai_api.validator", None)
+    validator = importlib.import_module("sidewalk_ai_api.validator")
+    table = main.accuracy_mappings["nosidewalk"]["correct"]
+
+    def accuracy(verdict, map_score):
+        return max(a for t, a in table.items() if float(t) <= map_score) if verdict == "correct" else 0
+
+    rng = np.random.default_rng(0)
+    passed = 0
+    try:
+        for _ in range(300):
+            margins = rng.normal(-6, 4, 5).tolist()
+            v = validator.ImageValidator.__new__(validator.ImageValidator)
+            v.image_processor = lambda image, return_tensors: types.SimpleNamespace(to=lambda device: {})
+            v.models = [fake_model(m) for m in margins]
+            answers = [v.answer(m, {}) for m in v.models]
+            got = v.validate(None)
+            assert got in answers and got[0] == ("incorrect" if sorted(margins)[2] > 0 else "correct")
+            for gate in (0.8, 0.92, 0.95):
+                majority = sum(accuracy(a[0], a[2]) >= gate for a in answers) >= 3
+                assert (accuracy(got[0], got[2]) >= gate) == majority
+                passed += majority
+        assert 50 < passed < 850                                      # both outcomes were exercised
+    finally:
+        sys.modules.pop("sidewalk_ai_api.validator", None)
+
+
+def test_nosidewalk_sees_the_whole_view_and_needs_no_depth(app_with):
+    """The validator gets the uncropped view, and the depth model is not called."""
+    client, depth, set_pano = app_with
+    set_pano(np.full((PANO_H, PANO_W, 3), 200, dtype=np.uint8))
+    r = post(client, label_type="nosidewalk")
+    assert r.status_code == 200 and r.get_json()["validation_result"] == "correct"
+    assert depth.images == [] and depth.tagger.images == []
+    assert "depth" not in r.headers["Server-Timing"]
+    assert "tags" not in r.get_json() and "tagger_model_id" not in r.get_json()
+    whole = np.asarray(depth.validator.images[-1])
+    assert whole.shape == (640, 640, 3)
+    # A pano that is white only far from the label: outside the depth-sized crop, inside the whole view.
+    image = np.zeros((PANO_H, PANO_W, 3), dtype=np.uint8)
+    image[:, int(PANO_W * 0.39):int(PANO_W * 0.41)] = 255             # 32 to 40 degrees right of x = 0.3
+    set_pano(image)
+    post(client, label_type="nosidewalk")
+    assert np.asarray(depth.validator.images[-1]).max() > 200
+    post(client, label_type="curbramp")
+    assert np.asarray(depth.validator.images[-1]).max() < 50
+
+
+def test_validator_files_of_a_single_model_and_an_ensemble():
+    vm = model_map.MODEL_MAP["validator_models"]
+    assert model_map.validator_files(vm["curbramp"]) == ["preprocessor_config.json", "config.json", "model.safetensors"]
+    files = model_map.validator_files(vm["nosidewalk"])
+    assert len(files) == 11 and files[0] == "preprocessor_config.json" and "fold4/model.safetensors" in files
 
 
 def test_validator_score_keeps_apart_what_float32_rounds_to_one(monkeypatch):
@@ -574,8 +648,7 @@ def test_validator_score_keeps_apart_what_float32_rounds_to_one(monkeypatch):
         def validate(margin):
             v = validator.ImageValidator.__new__(validator.ImageValidator)
             v.image_processor = lambda image, return_tensors: types.SimpleNamespace(to=lambda device: {})
-            v.model = lambda **inputs: types.SimpleNamespace(logits=main.torch.tensor([[0.0, margin]]))
-            v.model.config = types.SimpleNamespace(id2label={0: "correct", 1: "incorrect"})
+            v.models = [fake_model(margin)]
             return v.validate(None)
         for margin in (0.5, 5.0, 20.0, 25.0):
             verdict, score, map_score = validate(margin)
