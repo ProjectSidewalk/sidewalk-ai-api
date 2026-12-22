@@ -9,6 +9,7 @@ import importlib
 import inspect
 import io
 import json
+import math
 import re
 import runpy
 import sys
@@ -56,7 +57,7 @@ class StubValidator:
 
     def validate(self, image):
         self.images.append(image)
-        return "correct", 0.97
+        return "correct", 0.97, 0.97
 
 
 class StubTagger:
@@ -561,6 +562,41 @@ def test_image_validator_loads_the_model_without_hub_kernels(monkeypatch, model_
     assert [repo for repo, _ in loads] == [f"projectsidewalk/{entry['model_id']}"]
     assert loads[0][1]["use_kernels"] is False
     assert loads[0][1]["revision"] == entry["revision"]
+
+
+def test_validator_score_keeps_apart_what_float32_rounds_to_one(monkeypatch):
+    """Logit margins of 20 and 25 are both exactly 1.0 in float32. `score` still ranks them; `map_score` stays 1.0."""
+    monkeypatch.setitem(sys.modules, "transformers",
+                        types.SimpleNamespace(AutoImageProcessor=None, AutoModelForImageClassification=None))
+    sys.modules.pop("sidewalk_ai_api.validator", None)
+    validator = importlib.import_module("sidewalk_ai_api.validator")
+    try:
+        def validate(margin):
+            v = validator.ImageValidator.__new__(validator.ImageValidator)
+            v.image_processor = lambda image, return_tensors: types.SimpleNamespace(to=lambda device: {})
+            v.model = lambda **inputs: types.SimpleNamespace(logits=main.torch.tensor([[0.0, margin]]))
+            v.model.config = types.SimpleNamespace(id2label={0: "correct", 1: "incorrect"})
+            return v.validate(None)
+        for margin in (0.5, 5.0, 20.0, 25.0):
+            verdict, score, map_score = validate(margin)
+            assert verdict == "incorrect"
+            assert score == pytest.approx(1 / (1 + math.exp(-margin)), abs=1e-15)
+            assert map_score == pytest.approx(score, abs=1e-6)
+        assert validate(20.0)[1] < validate(25.0)[1] < 1.0
+        assert validate(20.0)[2] == validate(25.0)[2] == 1.0
+        assert validate(-3.0)[0] == "correct"
+    finally:
+        sys.modules.pop("sidewalk_ai_api.validator", None)
+
+
+def test_the_accuracy_is_looked_up_in_float32(app_with, monkeypatch):
+    """An Obstacle "correct" clears the website's gate only in the map's 1.0 row, so a float64 lookup would lose it."""
+    client, depth, _ = app_with
+    monkeypatch.setattr(depth.validator, "validate", lambda image: ("correct", 0.99999999, 1.0))
+    body = post(client, label_type="obstacle").get_json()
+    table = main.accuracy_mappings["obstacle"]["correct"]
+    assert body["validation_score"] == 0.99999999
+    assert body["validation_estimated_accuracy"] == table["1.0"] >= 0.92 > table["0.999999"]
 
 
 def test_download_hf_models_refuses_a_placeholder_before_downloading(monkeypatch):

@@ -76,6 +76,15 @@ def test_lookup_is_the_floor_not_the_ceiling():
     assert any("this checkout's map gives 0.5" in p for p in problems), problems
 
 
+def test_a_score_just_under_one_may_read_the_maps_last_row():
+    """The API looks the map up in float32, where 0.99999999 is 1.0, and serves the score in float64."""
+    resp = good_response("obstacle", 0.99999999)
+    resp["validation_estimated_accuracy"] = MAPS["obstacle"]["correct"]["1.0"]
+    assert ps.check_response(resp, "obstacle", MAPS) == []
+    resp["validation_score"] = 0.9999990                               # well over one float32 step below 1.0
+    assert any("this checkout's map gives" in p for p in ps.check_response(resp, "obstacle", MAPS))
+
+
 def rows_for(revision, label_types=("curbramp", "crosswalk")):
     return [{"label_type": t, "validator_revision": revision} for t in label_types]
 

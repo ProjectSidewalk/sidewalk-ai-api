@@ -57,6 +57,7 @@ import json
 import os
 import platform
 import re
+import struct
 import sys
 import urllib.error
 import urllib.parse
@@ -159,6 +160,21 @@ def lookup_accuracy(class_map, confidence):
     return accuracy
 
 
+def map_accuracies(class_map, score):
+    """The accuracies the API may serve for ``score``. It looks the map up with the float32 probability, while
+    `validation_score` is the float64 one (API 1.2.3), so this rounds first: 0.99999999 reads the map's 1.0 row. The
+    model's own float32 softmax can land one float32 step from the rounded value, hence the neighbours.
+
+    >>> map_accuracies({"0.5": 0.4, "1.0": 0.9}, 0.99999999)
+    {0.4, 0.9}
+    >>> map_accuracies({"0.5": 0.4, "1.0": 0.9}, 0.8)
+    {0.4}
+    """
+    bits = struct.unpack("<I", struct.pack("<f", score))[0]
+    near = (struct.unpack("<f", struct.pack("<I", bits + d))[0] for d in (-1, 0, 1) if bits + d >= 0)
+    return {lookup_accuracy(class_map, min(x, 1.0)) for x in near}
+
+
 def check_response(resp, label_type, maps=None):
     """Problems with a /process response that would make the website's parse fail or that show the wrong model or
     map is being served. Returns a list of strings, empty when the response is sound."""
@@ -201,9 +217,10 @@ def check_response(resp, label_type, maps=None):
         need("tagger_training_date", str, is_date, "not MM-dd-yyyy")
         need("tagger_revision", str, lambda v: bool(REVISION.fullmatch(v)), "not a 40-hex HuggingFace commit")
     if maps and result in ("correct", "incorrect") and score is not None and accuracy is not None:
-        want = lookup_accuracy(maps[label_type][result], float(score))
-        if abs(float(accuracy) - want) > 1e-9:
-            problems.append(f"validation_estimated_accuracy {accuracy} but this checkout's map gives {want} at "
+        want = map_accuracies(maps[label_type][result], float(score))
+        if all(abs(float(accuracy) - w) > 1e-9 for w in want):
+            shown = " or ".join(str(w) for w in sorted(want))
+            problems.append(f"validation_estimated_accuracy {accuracy} but this checkout's map gives {shown} at "
                             f"confidence {score}: the instance serves a different accuracy_mappings/{label_type}.json")
     return problems
 

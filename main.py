@@ -407,17 +407,18 @@ def process():
             # this stage); on raw crops p(incorrect) moved by up to 0.11. The taggers above keep the raw crop: their
             # training data did not go through this pipeline.
             validator_image = webp_round_trip(perspective_image)
-            validation_result, validation_confidence = validator.validate(validator_image)
+            validation_result, validation_score, map_score = validator.validate(validator_image)
 
-        # Find the highest mapping that's less than or equal to the confidence
+        # Find the highest mapping that's less than or equal to the confidence, in the float32 precision the maps
+        # were fitted in (see ImageValidator.validate).
         accuracy = 0
         for threshold, acc in accuracy_mappings[label_type][validation_result].items():
-            if float(threshold) <= validation_confidence:
+            if float(threshold) <= map_score:
                 accuracy = acc
 
         response.update({
             "validation_result": validation_result,
-            "validation_score": validation_confidence,
+            "validation_score": validation_score,
             "validation_estimated_accuracy": accuracy,
             "validator_model_id": MODEL_MAP["validator_models"][label_type]["model_id"],
             "validator_training_date": MODEL_MAP["validator_models"][label_type]["training_date"],
