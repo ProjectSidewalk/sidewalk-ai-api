@@ -3,7 +3,7 @@
 # build unless each validator's upload holds the accuracy map MODEL_MAP binds to it (sidewalk-ai-api#24).
 import os
 from huggingface_hub import hf_hub_download, snapshot_download
-from sidewalk_ai_api.model_map import HUB_ACCURACY_MAP, MODEL_MAP, check_hub_accuracy_map, pinned_revision
+from sidewalk_ai_api.model_map import HUB_ACCURACY_MAP, MODEL_MAP, check_hub_accuracy_map, pinned_revision, validator_files
 
 # Every revision is checked first, so an unpinned entry fails the build before any download starts.
 for kind in ("tagger_models", "validator_models"):
@@ -23,4 +23,4 @@ for entry in MODEL_MAP["tagger_models"].values():
 for entry in MODEL_MAP["validator_models"].values():
     # Only the files transformers loads (older revisions of these repos also hold ~2.4 GB of optimizer state).
     snapshot_download(f"projectsidewalk/{entry['model_id']}", revision=entry["revision"],
-                      allow_patterns=["config.json", "preprocessor_config.json", "model.safetensors"])
+                      allow_patterns=validator_files(entry))

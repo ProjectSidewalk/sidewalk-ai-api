@@ -27,7 +27,7 @@ The following parameters are sent in the body of the request.
 
 | Parameter     | Data Type | Required | Description                                                                                                                                                                                                                                       |
 | :------------ | :-------- | :------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `label_type`  | String    | Yes      | The type of accessibility feature being analyzed. Supported types with trained models include `curbramp`, `crosswalk`, `obstacle`, `surfaceproblem`, and `nocurbramp`.                                                                               |
+| `label_type`  | String    | Yes      | The type of accessibility feature being analyzed. Supported types with trained models include `curbramp`, `crosswalk`, `obstacle`, `surfaceproblem`, `nocurbramp`, and `nosidewalk`.                                                                               |
 | `panorama_id` | String    | Yes      | The unique identifier for the panorama image where the label is located: 1 to 128 letters, digits, `-`, `_` or `.`, not starting with `.`. |
 | `x`           | Float     | Yes      | The horizontal coordinate of the label on the equirectangular panorama. This value **must be normalized** to be between 0 and 1, where `0.0` represents the far-left edge and `1.0` represents the far-right edge. To calculate, use: `pixel_x / image_width`. |
 | `y`           | Float     | Yes      | The vertical coordinate of the label on the equirectangular panorama. This value **must be normalized** to be between 0 and 1, where `0.0` represents the top edge and `1.0` represents the bottom edge. To calculate, use: `pixel_y / image_height`. |
@@ -96,7 +96,8 @@ Responses also include a `Server-Timing` header with how long each step took in 
 The fields returned in the response are conditional on the `label_type` due to model availability.
 
 -   **Tag-related fields** (`tag_scores`, `tags`, `tags_not_present`, `tagger_model_id`, `tagger_training_date`, `tagger_revision`) are returned for: `["crosswalk", "curbramp", "obstacle", "surfaceproblem"]`.
--   **Validation-related fields** (`validation_result`, `validation_score`, `validation_estimated_accuracy`, `validator_model_id`, `validator_training_date`, `validator_revision`) are returned for: `["crosswalk", "curbramp", "obstacle", "surfaceproblem", "nocurbramp"]`.
+-   **Validation-related fields** (`validation_result`, `validation_score`, `validation_estimated_accuracy`, `validator_model_id`, `validator_training_date`, `validator_revision`) are returned for: `["crosswalk", "curbramp", "obstacle", "surfaceproblem", "nocurbramp", "nosidewalk"]`.
+-   **`nosidewalk`** is answered by five models: `validation_result`, `validation_score` and `validation_estimated_accuracy` are those of the median one, so the accuracy reaches a threshold exactly when at least three of the five do. It looks at the whole 90° view rather than a depth-sized crop.
 
 If a `label_type` is submitted that does not support a particular analysis, the corresponding fields will be omitted from the JSON response.
 

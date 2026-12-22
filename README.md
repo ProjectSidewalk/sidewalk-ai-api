@@ -161,7 +161,7 @@ Please note that `tag_scores` and `tags` will not be returned if the `label_type
 `["crosswalk", "curbramp", "obstacle", "surfaceproblem"]`
 
 Likewise, `validation_result`, `validation_score`, and `validation_estimated_accuracy` will not be returned if the `label_type` does not match the following:
-`["crosswalk", "curbramp", "obstacle", "surfaceproblem", "nocurbramp"]`
+`["crosswalk", "curbramp", "obstacle", "surfaceproblem", "nocurbramp", "nosidewalk"]`
 
 This is because we do not have models for other label types yet.
 

@@ -46,6 +46,16 @@
       ],
       "model_id": "sidewalk-validator-ai-nocurbramp",
       "training_date": "10-21-2026"
+    },
+    "nosidewalk": {
+      "validator_revision": "TODO(jon): pin revision after publish",
+      "sha256": "1ebaa2d88acbe285b5ae363a12dab219e47d32457f09a74923d7491b2f0623d5",
+      "hold_back": [
+        "incorrect"
+      ],
+      "model_id": "sidewalk-validator-ai-nosidewalk",
+      "training_date": "11-12-2026",
+      "fitted_by": "sidewalk-validator-ai analysis/nosidewalk_gate.py fit_map on the 758 pooled out-of-fold predictions of the five gate2 fold models, prior P(correct) = 0.8306: the map round b was gated with (docs/nosidewalk-2026-11.md). Rebuilt 2026-12-22; it reproduces the verdicts of all 1,197 scored labels of that round."
     }
   }
 }

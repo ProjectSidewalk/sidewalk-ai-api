@@ -66,7 +66,7 @@ def add_server_timing(response):
 
 
 TAGGER_LABEL_TYPES = ["crosswalk", "curbramp", "obstacle", "surfaceproblem"]
-VALIDATOR_LABEL_TYPES = ["crosswalk", "curbramp", "obstacle", "surfaceproblem", "nocurbramp"]
+VALIDATOR_LABEL_TYPES = ["crosswalk", "curbramp", "obstacle", "surfaceproblem", "nocurbramp", "nosidewalk"]
 
 accuracy_mappings = {label_type: json.load(open(f"accuracy_mappings/{label_type}.json"))
                  for label_type in VALIDATOR_LABEL_TYPES}
@@ -294,6 +294,17 @@ def webp_round_trip(image, quality=WEBP_QUALITY):
     return Image.open(io.BytesIO(buf.getvalue())).convert("RGB")
 
 
+def depth_crop_half(depth, center_x, center_y):
+    """Half-size in pixels of the crop around the label at the view's centre: 6100 / its depth in metres, so closer
+    features get larger crops."""
+    # Computed in float64 as training's data_generation.py does; int(float32(1 / d) * 6100) differs for about
+    # one label in 90,000 (sidewalk-validator-ai docs/serving-parity-2026-10.md).
+    depth_at_label = float(depth[center_y, center_x])
+    if not math.isfinite(depth_at_label) or depth_at_label <= 0:   # training's depth_sized_crop raises the same way
+        raise InvalidField(f"bad depth {depth_at_label} at the label: cannot size the crop")
+    return int(6100 / depth_at_label)
+
+
 @api.route("/process", methods=["POST"])
 def process():
     models = current_app.config["MODELS"]
@@ -343,19 +354,17 @@ def process():
         tilt_applied = tilt is not None
         perspective_image = panorama.to_perspective_image(view, tilt)
 
-    with timed("depth"):
-        depth = models.depth.predict_depth(perspective_image)
-
     center_x, center_y = perspective_image.shape[1] // 2, perspective_image.shape[0] // 2
     img_h, img_w = perspective_image.shape[:2]
 
-    # Half-size of the crop around the label, in pixels: 6100 / depth in metres, so closer features get larger
-    # crops. Computed in float64 as training's data_generation.py does; int(float32(1 / d) * 6100) differs for about
-    # one label in 90,000 (sidewalk-validator-ai docs/serving-parity-2026-10.md).
-    depth_at_label = float(depth[center_y, center_x])
-    if not math.isfinite(depth_at_label) or depth_at_label <= 0:   # training's depth_sized_crop raises the same way
-        raise InvalidField(f"bad depth {depth_at_label} at the label: cannot size the crop")
-    crop_size_half = int(6100 / depth_at_label)
+    if MODEL_MAP["validator_models"][label_type].get("crop") == "whole_view":
+        # A missing sidewalk is judged from its surroundings, so its validator was trained on the whole view
+        # (sidewalk-validator-ai's --fixed-crop-half-px 1024). No depth is needed.
+        crop_size_half = max(center_x, center_y)
+    else:
+        with timed("depth"):
+            depth = models.depth.predict_depth(perspective_image)
+        crop_size_half = depth_crop_half(depth, center_x, center_y)
 
     start_x = max(0, center_x - crop_size_half)
     start_y = max(0, center_y - crop_size_half)

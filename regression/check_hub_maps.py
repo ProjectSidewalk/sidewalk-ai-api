@@ -5,7 +5,7 @@ sha256 that MODEL_MAP, accuracy_mappings/<type>.json and tests/hub_accuracy_maps
 The unit tests compare those three against each other only (their stand-in hub serves maps by the hashes in
 tests/hub_accuracy_maps.json), so an edit that changes all three consistently passes them; the image build and
 startup would refuse it, and this catches it before either. Run it from the repo root after any change to MODEL_MAP,
-the maps or the record, and before a deploy (five ~11 KB downloads into a temporary cache, no weights, no token):
+the maps or the record, and before a deploy (one ~11 KB download per type into a temporary cache, no weights, no token):
 
     python3 regression/check_hub_maps.py
 
