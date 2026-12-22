@@ -30,19 +30,43 @@ git submodule init
 git submodule update
 ```
 
-## Download checkpoints
+## Get the models
+
+The models are served from `models/` in this checkout (about 8 GB, not in git). Each one is a folder, `models/<name>/<revision>/`, with a `SHA256SUMS` listing its files. `sidewalk_ai_api/model_map.py` pins the hash of every list, so a missing or changed file stops the build, and stops the API at startup.
+
+`fetch_models.py` fills the folder. It needs only Python 3.9 or newer. Copy the models from your own storage, a folder with the same layout:
+
 ```bash
-./download_models.sh
+export SIDEWALK_MODEL_STORE=/path/to/store
+python3 fetch_models.py
 ```
-This fetches the depth model. The tagger and validator models download from HuggingFace on first start, at the revisions pinned in `sidewalk_ai_api/model_map.py` (the Docker build bakes them into the image).
+
+Or download the published ones from HuggingFace. This happens only when you ask for it, and nothing contacts HuggingFace after that:
+
+```bash
+python3 fetch_models.py --from-huggingface
+```
+
+To start a store, copy a filled `models/` folder to storage that is backed up. Never edit a model's folder in place.
+
+### Add or change a model
+
+1. Put its files in a new folder. A validator needs `config.json`, `preprocessor_config.json`, `model.safetensors` and `confidence_precision_map.json` (the same file as `accuracy_mappings/<label_type>.json`); a tagger needs its `.pth`.
+2. Run `python3 fetch_models.py --manifest <folder>`. It writes `SHA256SUMS` and prints its hash.
+3. Rename the folder to `<store>/<name>/<revision>/`. For a model that is only in our storage, the revision is that hash. For one on HuggingFace, it is the commit.
+4. In `model_map.py`, set the entry's `revision`, `manifest_sha256` and `training_date`. For a validator, also set `accuracy_map_sha256`, and update `accuracy_mappings/`.
+
+To go back to an older model, revert that change to `model_map.py` and `accuracy_mappings/` and rebuild, or start an older image (below).
 
 ## Build
 
 ```bash
 
-docker  build  -t  sidewalk-ai-api  .
+./docker_build.sh
 
 ```
+
+This runs `fetch_models.py`, then copies the models into the image.
 
 ## Run
 
@@ -84,7 +108,7 @@ docker tag sidewalk-ai-api:<older-tag> sidewalk-ai-api
 
 ```
 
-Each build contains its own copy of every model, so rolling back also rolls back the models. Old builds take several GB each; delete ones you don't need with `docker rmi sidewalk-ai-api:<tag>`.
+Each build contains its own copy of every model, so rolling back also rolls back the models, even if the store has changed since. Old builds take several GB each; delete ones you don't need with `docker rmi sidewalk-ai-api:<tag>`.
 
 ## How production is deployed
 
@@ -120,8 +144,8 @@ Last checked against the server 2026-10-26. Nothing here is secret; the key neve
      `overlay2`, not `vfs`, which stores a full copy of every layer.
   4. `loginctl enable-linger`, so the daemon and container survive logout and reboot. It needs CSE IT here
      (`sudo loginctl enable-linger <username>`).
-  5. Clone this repo with `git clone --recursive` onto the local pool, e.g. `/m-make2/make2/sidewalk-ai-api/`; the
-     build downloads the models itself. Keep a second clone (e.g. `/m-make2/make2/sidewalk-ai-api-dev/`) for testing
+  5. Clone this repo with `git clone --recursive` onto the local pool, e.g. `/m-make2/make2/sidewalk-ai-api/`; and
+     fill its models folder ([Get the models](#get-the-models)). Keep a second clone (e.g. `/m-make2/make2/sidewalk-ai-api-dev/`) for testing
      branches, so the production clone stays on `main`.
   6. Put the API key in `~/.sidewalk-ai-api.env` (`chmod 600`). It is the website stages' `SIDEWALK_AI_API_KEY`, so
      to change it, change both at the same time. Get it from the current deployer in person, never by chat or ticket.

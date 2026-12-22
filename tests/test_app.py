@@ -25,7 +25,7 @@ from PIL import Image
 from sidewalk_panorama_tools.geometry import label_pixel, label_view, tilt_matrix
 
 import main
-from sidewalk_ai_api import model_map
+from sidewalk_ai_api import model_map, model_store
 from sidewalk_ai_api.panorama import Panorama
 
 AUTH = {"Authorization": "Bearer test-key"}
@@ -495,7 +495,7 @@ def test_pinned_revision_rejects_placeholders():
 
 def test_image_validator_refuses_a_placeholder_before_loading(monkeypatch):
     """ImageValidator goes through pinned_revision(): with the placeholder it raises before transformers is asked
-    for anything (a dropped call would download the repo's HEAD)."""
+    for anything."""
     calls = []
 
     class NeverLoaded:
@@ -520,7 +520,7 @@ def test_image_validator_refuses_a_placeholder_before_loading(monkeypatch):
     ({"use_kernels": True}, AssertionError),  # transformers ignored the argument
     ({}, AttributeError),                     # transformers renamed the attribute: fail, don't pass unchecked
 ])
-def test_image_validator_loads_the_model_without_hub_kernels(monkeypatch, model_attrs, error):
+def test_image_validator_loads_the_model_without_hub_kernels(monkeypatch, model_folders, model_attrs, error):
     """Since transformers 5.25, from_pretrained replaces the validators' GELUs on a GPU with kernels downloaded from
     the Hub unless told not to. ImageValidator must pass use_kernels=False and refuse a model that has them on."""
     loads = []
@@ -559,9 +559,9 @@ def test_image_validator_loads_the_model_without_hub_kernels(monkeypatch, model_
     finally:
         sys.modules.pop("sidewalk_ai_api.validator", None)
     entry = model_map.MODEL_MAP["validator_models"]["curbramp"]
-    assert [repo for repo, _ in loads] == [f"projectsidewalk/{entry['model_id']}"]
+    assert [folder for folder, _ in loads] == [str(model_folders.root / entry["model_id"] / entry["revision"])]
     assert loads[0][1]["use_kernels"] is False
-    assert loads[0][1]["revision"] == entry["revision"]
+    assert loads[0][1]["local_files_only"] is True
 
 
 def test_validator_score_keeps_apart_what_float32_rounds_to_one(monkeypatch):
@@ -599,31 +599,14 @@ def test_the_accuracy_is_looked_up_in_float32(app_with, monkeypatch):
     assert body["validation_estimated_accuracy"] == table["1.0"] >= 0.92 > table["0.999999"]
 
 
-def test_download_hf_models_refuses_a_placeholder_before_downloading(monkeypatch):
-    """download_hf_models.py checks every revision first: with one placeholder it raises before any download."""
-    calls = []
-
-    def never(*a, **k):
-        calls.append((a, k))
-        raise AssertionError("no download may start with an unpinned entry")
-
-    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(hf_hub_download=never, snapshot_download=never))
-    for t in main.VALIDATOR_LABEL_TYPES:          # pin every other entry, leave exactly one placeholder
-        monkeypatch.setitem(model_map.MODEL_MAP["validator_models"][t], "revision",
-                            model_map.PLACEHOLDER_REVISION if t == "obstacle" else "b" * 40)
-    with pytest.raises(RuntimeError, match="validator_models obstacle .* revision is not pinned"):
-        runpy.run_path("download_hf_models.py", run_name="__main__")
-    assert calls == []
-
-
 def test_model_map_entries_are_pinned():
-    """Every entry is a 40-hex commit (never a branch name or the placeholder). A new validator may carry
-    PLACEHOLDER_REVISION on a branch until it is published, but main must never be green with one."""
-    for label_type, entry in model_map.MODEL_MAP["tagger_models"].items():
-        model_map.pinned_revision(entry, f"tagger {label_type}")
-    for label_type, entry in model_map.MODEL_MAP["validator_models"].items():
-        model_map.pinned_revision(entry, f"validator {label_type}")
-        assert label_type in main.VALIDATOR_LABEL_TYPES
+    """Every entry has a real revision (never a branch name or the placeholder) and its manifest's hash. A new validator
+    may carry PLACEHOLDER_REVISION on a branch until its files are final, but main must never be green with one."""
+    entries = list(model_store.model_entries())
+    assert len(entries) == 1 + len(main.TAGGER_LABEL_TYPES) + len(main.VALIDATOR_LABEL_TYPES)
+    for what, entry in entries:
+        model_map.pinned_revision(entry, what)
+        assert re.fullmatch(r"[0-9a-f]{64}", entry["manifest_sha256"]), what
 
 
 def test_model_map_dates_parse_as_the_website_parses_them():
@@ -702,9 +685,9 @@ def _scratch_maps(tmp_path, monkeypatch):
     return scratch
 
 
-def _rebind(scratch, label_type, monkeypatch, hub=None):
+def _rebind(scratch, label_type, monkeypatch, folders=None):
     """Point MODEL_MAP, provenance.json and main.accuracy_mappings at the (tampered) scratch map, as a committer
-    updating both hashes would; with ``hub``, also publish it at the pinned revision of the stand-in hub."""
+    updating both hashes would; with ``folders``, also put it in the validator's own folder."""
     sha = model_map.accuracy_map_sha256(scratch / f"{label_type}.json")
     entry = model_map.MODEL_MAP["validator_models"][label_type]
     monkeypatch.setitem(entry, "accuracy_map_sha256", sha)
@@ -712,11 +695,11 @@ def _rebind(scratch, label_type, monkeypatch, hub=None):
     prov["maps"][label_type]["sha256"] = sha
     (scratch / "provenance.json").write_text(json.dumps(prov))
     monkeypatch.setitem(main.accuracy_mappings, label_type, json.load(open(scratch / f"{label_type}.json")))
-    if hub is not None:
-        hub.maps[(f"projectsidewalk/{entry['model_id']}", entry["revision"])] = (scratch / f"{label_type}.json").read_bytes()
+    if folders is not None:
+        folders.put_map(entry["model_id"], entry["revision"], (scratch / f"{label_type}.json").read_bytes())
 
 
-def test_startup_refuses_an_uncapped_map_for_a_held_back_verdict(monkeypatch, tmp_path, fake_hub):
+def test_startup_refuses_an_uncapped_map_for_a_held_back_verdict(monkeypatch, tmp_path, model_folders):
     """provenance.json says incorrect is held back: a map whose incorrect values rise above the cap is refused at
     startup even when both hashes were updated for it (the tests are not the only guard)."""
     scratch = _scratch_maps(tmp_path, monkeypatch)
@@ -729,7 +712,7 @@ def test_startup_refuses_an_uncapped_map_for_a_held_back_verdict(monkeypatch, tm
     # exactly at the cap is fine; a hold-back of a verdict the map does not have is a provenance error
     m["incorrect"]["1.0"] = model_map.HOLD_BACK_CAP
     (scratch / "crosswalk.json").write_text(json.dumps(m, indent=4) + "\n")
-    _rebind(scratch, "crosswalk", monkeypatch, hub=fake_hub)
+    _rebind(scratch, "crosswalk", monkeypatch, folders=model_folders)
     main.check_accuracy_maps(["crosswalk"])
     prov = json.load(open(scratch / "provenance.json"))
     prov["maps"]["crosswalk"]["hold_back"] = ["unsure"]
@@ -749,7 +732,7 @@ def test_check_accuracy_maps_compares_the_provenance_sha_with_the_file(monkeypat
         main.check_accuracy_maps(["obstacle"])
 
 
-# --- the hub's confidence_precision_map.json is the authority for each map (sidewalk-ai-api#24) ------------------------
+# --- the confidence_precision_map.json in a validator's folder is the authority for its map (sidewalk-ai-api#24) -------
 
 OLD_CROSSWALK = {"revision": "b7936e5bd17a4b96db301f954e5d3a5fe9eaf361", "training_date": "08-16-2025"}  # 2025-08 pin
 
@@ -759,22 +742,20 @@ def _hub_key(label_type):
     return f"projectsidewalk/{entry['model_id']}", entry["revision"]
 
 
-def test_hub_record_covers_the_model_map(fake_hub):
-    """tests/hub_accuracy_maps.json records, for every pinned validator, the hub map's sha256 at that revision, and it
-    is MODEL_MAP's; the stand-in hub serves each from the committed maps. A new pin needs its hash read from the hub."""
+def test_hub_record_covers_the_model_map(model_folders):
+    """tests/hub_accuracy_maps.json records, for every pinned validator, the sha256 of the map in its folder, and it
+    is MODEL_MAP's; the stand-in folders hold the committed maps. A new pin needs its hash read from its own files."""
     record = json.load(open("tests/hub_accuracy_maps.json"))["maps"]
     for label_type, entry in model_map.MODEL_MAP["validator_models"].items():
         repo, revision = _hub_key(label_type)
         assert record.get(repo, {}).get(revision) == entry["accuracy_map_sha256"], label_type
-        assert _hub_key(label_type) in fake_hub.maps, label_type
+        assert (model_folders.root / entry["model_id"] / revision / model_map.MODEL_ACCURACY_MAP).is_file(), label_type
     main.check_accuracy_maps()
-    assert sorted(c[2] for c in fake_hub.calls) == sorted(e["revision"] for e in model_map.MODEL_MAP["validator_models"].values())
-    assert {c[1] for c in fake_hub.calls} == {model_map.HUB_ACCURACY_MAP}
 
 
 def test_startup_refuses_two_swapped_maps_even_with_every_hash_updated(monkeypatch, tmp_path):
     """Swapping crosswalk.json and curbramp.json and updating both sha256s in MODEL_MAP and provenance.json passes
-    every in-repo check; the hub still holds each revision's own map, so startup refuses it."""
+    every in-repo check; each validator's folder still holds its own map, so startup refuses it."""
     scratch = _scratch_maps(tmp_path, monkeypatch)
     cw, cr = (scratch / "crosswalk.json").read_bytes(), (scratch / "curbramp.json").read_bytes()
     (scratch / "crosswalk.json").write_bytes(cr)
@@ -787,9 +768,9 @@ def test_startup_refuses_two_swapped_maps_even_with_every_hash_updated(monkeypat
             main.check_accuracy_maps([t])
 
 
-def test_startup_refuses_old_weights_repinned_with_the_new_map(monkeypatch, tmp_path, fake_hub):
+def test_startup_refuses_old_weights_repinned_with_the_new_map(monkeypatch, tmp_path, model_folders):
     """Re-pinning the 2025-08 crosswalk weights in both MODEL_MAP and provenance.json while keeping the new map: that
-    revision has no hub map (as on the real hub), so startup refuses it; had it one, a different map is refused too."""
+    revision's folder has no map (as published), so startup refuses it; had it one, a different map is refused too."""
     scratch = _scratch_maps(tmp_path, monkeypatch)
     for field, value in OLD_CROSSWALK.items():
         monkeypatch.setitem(model_map.MODEL_MAP["validator_models"]["crosswalk"], field, value)
@@ -797,12 +778,12 @@ def test_startup_refuses_old_weights_repinned_with_the_new_map(monkeypatch, tmp_
     prov["maps"]["crosswalk"].update(validator_revision=OLD_CROSSWALK["revision"],
                                      training_date=OLD_CROSSWALK["training_date"])
     (scratch / "provenance.json").write_text(json.dumps(prov))
-    with pytest.raises(RuntimeError, match=f"validator crosswalk: cannot get confidence_precision_map.json at "
-                                           f"revision {OLD_CROSSWALK['revision']}"):
+    with pytest.raises(RuntimeError, match=f"validator crosswalk .*revision {OLD_CROSSWALK['revision']} has no "
+                                           "confidence_precision_map.json"):
         main.check_accuracy_maps(["crosswalk"])
     old_map = json.load(open(scratch / "crosswalk.json"))
     old_map["correct"]["1.0"] = 0.99                                 # any other map, as fitted for the old weights
-    fake_hub.maps[_hub_key("crosswalk")] = json.dumps(old_map).encode()
+    model_folders.put_map("sidewalk-validator-ai-crosswalk", OLD_CROSSWALK["revision"], json.dumps(old_map).encode())
     with pytest.raises(RuntimeError, match="has sha256 .* not MODEL_MAP's accuracy_map_sha256"):
         main.check_accuracy_maps(["crosswalk"])
 
@@ -829,59 +810,6 @@ def test_startup_refuses_a_provenance_entry_missing_metadata(monkeypatch, tmp_pa
         main.check_accuracy_maps(["crosswalk"])
 
 
-def _run_download(monkeypatch, tmp_path, fake_hub, calls=None):
-    """Runs download_hf_models.py against stand-in downloads (snapshot_download writes what the stand-in hub holds at
-    each revision); appends every call, in order, to ``calls`` as (function, repo, allow_patterns or filename)."""
-    calls = [] if calls is None else calls
-
-    def snapshot_download(repo_id, revision=None, allow_patterns=None):
-        calls.append(("snapshot_download", repo_id, allow_patterns))
-        folder = tmp_path / "snapshots" / repo_id / revision
-        folder.mkdir(parents=True, exist_ok=True)
-        if model_map.HUB_ACCURACY_MAP in allow_patterns and (repo_id, revision) in fake_hub.maps:
-            (folder / model_map.HUB_ACCURACY_MAP).write_bytes(fake_hub.maps[(repo_id, revision)])
-        return str(folder)
-
-    def hf_hub_download(repo_id, filename, revision=None):
-        calls.append(("hf_hub_download", repo_id, filename))
-
-    monkeypatch.setitem(sys.modules, "huggingface_hub",
-                        types.SimpleNamespace(hf_hub_download=hf_hub_download, snapshot_download=snapshot_download))
-    runpy.run_path("download_hf_models.py", run_name="__main__")
-    return calls
-
-
-def test_download_hf_models_checks_the_hub_map(monkeypatch, tmp_path, fake_hub):
-    """The image build downloads each validator's hub map and fails unless its sha256 is MODEL_MAP's: a map hash
-    swapped between two entries, or a revision with no map, stops the build."""
-    calls = _run_download(monkeypatch, tmp_path, fake_hub)
-    n = len(main.VALIDATOR_LABEL_TYPES)
-    assert [c[2] for c in calls[:n]] == [[model_map.HUB_ACCURACY_MAP]] * n         # every map, before any weights
-    assert len(calls) == 2 * n + len(model_map.MODEL_MAP["tagger_models"])
-    vm = model_map.MODEL_MAP["validator_models"]
-    cw, cr = vm["crosswalk"]["accuracy_map_sha256"], vm["curbramp"]["accuracy_map_sha256"]
-    monkeypatch.setitem(vm["crosswalk"], "accuracy_map_sha256", cr)
-    monkeypatch.setitem(vm["curbramp"], "accuracy_map_sha256", cw)
-    with pytest.raises(RuntimeError, match="validator_models crosswalk .* not MODEL_MAP's accuracy_map_sha256"):
-        _run_download(monkeypatch, tmp_path, fake_hub)
-    monkeypatch.setitem(vm["crosswalk"], "accuracy_map_sha256", cw)
-    monkeypatch.setitem(vm["curbramp"], "accuracy_map_sha256", cr)
-    monkeypatch.setitem(vm["crosswalk"], "revision", OLD_CROSSWALK["revision"])
-    with pytest.raises(RuntimeError, match=f"revision {OLD_CROSSWALK['revision']} has no confidence_precision_map.json"):
-        _run_download(monkeypatch, tmp_path, fake_hub)
-
-
-def test_download_hf_models_checks_every_map_before_any_weights(monkeypatch, tmp_path, fake_hub):
-    """A mismatch on the last validator stops the build before a single tagger or validator weight is requested."""
-    last = list(model_map.MODEL_MAP["validator_models"])[-1]
-    monkeypatch.setitem(model_map.MODEL_MAP["validator_models"][last], "accuracy_map_sha256", "0" * 64)
-    calls = []
-    with pytest.raises(RuntimeError, match=f"validator_models {last} .* not MODEL_MAP's"):
-        _run_download(monkeypatch, tmp_path, fake_hub, calls)
-    assert len(calls) == len(main.VALIDATOR_LABEL_TYPES)
-    assert all(c[0] == "snapshot_download" and c[2] == [model_map.HUB_ACCURACY_MAP] for c in calls)
-
-
 def test_live_hub_check_script(fake_hub, capsys):
     """regression/check_hub_maps.py (run by hand against the real hub) passes on the committed set and names a
     validator whose hub map is not what MODEL_MAP, the map file and the record say; here against the stand-in hub."""
@@ -894,8 +822,9 @@ def test_live_hub_check_script(fake_hub, capsys):
     assert done.value.code == 1 and "FAIL obstacle" in capsys.readouterr().err
 
 
-def test_load_models_runs_the_map_check_first(monkeypatch):
-    """load_models() calls check_accuracy_maps() before importing any model code, on the real startup path."""
+def test_load_models_checks_the_files_then_the_maps_first(monkeypatch):
+    """load_models() calls verify_models() and check_accuracy_maps() before importing any model code, on the real
+    startup path."""
     calls = []
 
     class Stop(Exception):
@@ -905,16 +834,17 @@ def test_load_models_runs_the_map_check_first(monkeypatch):
         calls.append("checked")
         raise Stop()                                                 # so no model module is imported afterwards
 
+    monkeypatch.setattr(main, "verify_models", lambda: calls.append("verified"))
     monkeypatch.setattr(main, "check_accuracy_maps", record)
     monkeypatch.setattr(main.torch.cuda, "is_available", lambda: True)
     with pytest.raises(Stop):
         main.load_models()
-    assert calls == ["checked"]
+    assert calls == ["verified", "checked"]
     monkeypatch.setattr(main.torch.cuda, "is_available", lambda: False)
     monkeypatch.delenv("SIDEWALK_ALLOW_CPU", raising=False)
     with pytest.raises(SystemExit):                                  # no GPU: exits before the check, as documented
         main.load_models()
-    assert calls == ["checked"]
+    assert calls == ["verified", "checked"]
 
 
 def test_webp_round_trip_time_is_counted_in_the_validator_stage(app_with, monkeypatch):

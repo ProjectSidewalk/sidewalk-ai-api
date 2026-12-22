@@ -9,21 +9,26 @@ RUN apt-get update && apt-get install wget git gcc ffmpeg libsm6 libxext6 -y && 
 # --break-system-packages: the base image's torch lives in the system Python, so install next to it.
 COPY requirements.txt ./
 RUN pip install --no-deps --no-cache-dir --break-system-packages -r requirements.txt
-COPY download_models.sh ./
-RUN mkdir -p checkpoints && bash download_models.sh
-# Bake in the tagger and validator weights pinned in MODEL_MAP, so containers start without downloading them.
-COPY download_hf_models.py ./
-COPY sidewalk_ai_api/model_map.py sidewalk_ai_api/
-RUN python3 download_hf_models.py
+# Bake in the models pinned in MODEL_MAP, which docker_build.sh has put in models/ (fetch_models.py), so an image never
+# depends on a folder outside it and rolling back an image rolls back its models. The build downloads no weights.
+COPY models ./models
 
-COPY . /app
+# The code, listed rather than `COPY . /app`, which would add a second copy of models/ (about 8 GB) to the image.
+# A new file or folder the API needs at run time goes here.
+COPY API_VERSION main.py ignition.sh fetch_models.py mappings.json tag_thresholds.json ./
+COPY accuracy_mappings ./accuracy_mappings
+COPY dinov2 ./dinov2
+COPY Depth-Anything-V2 ./Depth-Anything-V2
+COPY sidewalk_ai_api ./sidewalk_ai_api
+# Every file must be the pinned one; startup checks again.
+RUN python3 fetch_models.py --check
 
 # Keep freed memory in the process for reuse. Each request makes several ~100 MB arrays, and by default glibc returns
 # each one to the kernel when freed, so the next is fresh memory that has to be faulted in page by page. When the
 # server is short of free memory, that took ~300 ms per array instead of ~15 ms.
 ENV MALLOC_MMAP_THRESHOLD_=1073741824 MALLOC_TRIM_THRESHOLD_=4294967296
 
-# Load the baked-in models without contacting HuggingFace, so a missing file fails at startup instead of downloading.
+# The models load from /app/models. This makes sure transformers never tries to contact HuggingFace.
 ENV HF_HUB_OFFLINE=1
 
 EXPOSE 5000

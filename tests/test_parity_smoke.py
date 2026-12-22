@@ -39,7 +39,7 @@ def test_good_responses_pass():
     ("validator_training_date", "13-01-2026", "not MM-dd-yyyy"),       # month 13
     ("tagger_training_date", "10/21/2026", "not MM-dd-yyyy"),
     ("image_source", "disk", "not in the website's enum"),
-    ("validator_revision", "main", "not a 40-hex"),
+    ("validator_revision", "main", "not a 40- or 64-hex"),
     ("coord_frame", "gravity", "coord_frame ="),
     ("validation_result", "unsure", "validation_result ="),
     ("validation_score", 1.5, "validation_score ="),

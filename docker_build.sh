@@ -11,4 +11,8 @@ REV=$(git rev-parse --short HEAD)
 [ -z "$(git status --porcelain)" ] || REV="$REV-dirty"
 VERSION_TAG="$(cat API_VERSION)-$(date +%F-%H%M)-$REV"
 
+# Put the pinned models in models/, from SIDEWALK_MODEL_STORE, and check them. Without a store, run
+# `python3 fetch_models.py --from-huggingface` once first; HuggingFace is never used unless asked for.
+python3 fetch_models.py || exit 1
+
 docker  build  -t  $IMAGE  -t  $IMAGE:$VERSION_TAG  --label  org.opencontainers.image.revision=$(git rev-parse HEAD)  .

@@ -165,5 +165,5 @@ cython_debug/
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
-# The image downloads these itself (download_models.sh).
-checkpoints/*.pth
+# Half-finished downloads (fetch_models.py).
+models/*/.fetch-*

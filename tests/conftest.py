@@ -1,6 +1,7 @@
 """Lets the tests import main.py on a machine with no GPU, no checkpoints, no transformers and no Depth-Anything-V2
 submodule: the models are only loaded by main.create_app() with no argument, and the tests pass stand-ins instead.
-huggingface_hub is a stand-in too (FakeHub), serving the hub's accuracy maps as recorded in tests/hub_accuracy_maps.json.
+The models folder is a stand-in too (model_folders): each pinned validator's folder with only its accuracy map in it, as
+recorded in tests/hub_accuracy_maps.json. huggingface_hub is one as well (FakeHub), for regression/check_hub_maps.py.
 
 Run from the repo root, in a venv with only the CPU packages (no model downloads, no network):
 
@@ -64,6 +65,27 @@ class FakeHub:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(self.maps[(repo_id, revision)])
         return str(path)
+
+
+class ModelFolders:
+    """A models folder (SIDEWALK_MODELS_DIR) that holds the recorded accuracy maps and no weights."""
+    def __init__(self, root):
+        self.root = root
+        for (repo, revision), data in _hub_maps().items():
+            self.put_map(repo.split("/")[1], revision, data)
+
+    def put_map(self, name, revision, data):
+        folder = self.root / name / revision
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "confidence_precision_map.json").write_bytes(data)
+
+
+@pytest.fixture(autouse=True)
+def model_folders(tmp_path_factory, monkeypatch):
+    folders = ModelFolders(tmp_path_factory.mktemp("models"))
+    monkeypatch.setenv("SIDEWALK_MODELS_DIR", str(folders.root))
+    monkeypatch.delenv("SIDEWALK_MODEL_STORE", raising=False)
+    return folders
 
 
 @pytest.fixture(autouse=True)

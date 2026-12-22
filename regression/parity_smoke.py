@@ -147,7 +147,7 @@ def preflight(rows, prov, allow_other_arch):
 # casts no vote. So every response is checked whole, not just its probabilities.
 WEBSITE_IMAGE_SOURCES = {"cache", "download"}
 TAGGER_LABEL_TYPES = {"crosswalk", "curbramp", "obstacle", "surfaceproblem"}
-REVISION = re.compile(r"[0-9a-f]{40}")
+REVISION = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")  # a HuggingFace commit, or the manifest hash of a model only we hold
 DEFAULT_MAPS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "accuracy_mappings")
 
 
@@ -208,14 +208,14 @@ def check_response(resp, label_type, maps=None):
     accuracy = need("validation_estimated_accuracy", (int, float), lambda v: 0.0 <= v <= 1.0)
     need("validator_model_id", str, lambda v: v == f"sidewalk-validator-ai-{label_type}")
     need("validator_training_date", str, is_date, "not MM-dd-yyyy")
-    need("validator_revision", str, lambda v: bool(REVISION.fullmatch(v)), "not a 40-hex HuggingFace commit")
+    need("validator_revision", str, lambda v: bool(REVISION.fullmatch(v)), "not a 40- or 64-hex revision")
     if label_type in TAGGER_LABEL_TYPES:
         need("tags", list)
         need("tags_not_present", list)
         need("tag_scores", dict, lambda v: all(isinstance(x, (int, float)) for x in v.values()), "non-numeric score")
         need("tagger_model_id", str)
         need("tagger_training_date", str, is_date, "not MM-dd-yyyy")
-        need("tagger_revision", str, lambda v: bool(REVISION.fullmatch(v)), "not a 40-hex HuggingFace commit")
+        need("tagger_revision", str, lambda v: bool(REVISION.fullmatch(v)), "not a 40- or 64-hex revision")
     if maps and result in ("correct", "incorrect") and score is not None and accuracy is not None:
         want = map_accuracies(maps[label_type][result], float(score))
         if all(abs(float(accuracy) - w) > 1e-9 for w in want):

@@ -4,8 +4,9 @@ from flask import Blueprint, Flask, current_app, g, request, jsonify
 from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 from PIL import Image
 from sidewalk_ai_api.panorama import Panorama
-from sidewalk_ai_api.model_map import (HOLD_BACK_CAP, HUB_ACCURACY_MAP, MODEL_MAP, accuracy_map_sha256,
-                                       check_hub_accuracy_map, pinned_revision)
+from sidewalk_ai_api.model_map import (HOLD_BACK_CAP, MODEL_ACCURACY_MAP, MODEL_MAP, accuracy_map_sha256,
+                                       check_model_accuracy_map)
+from sidewalk_ai_api.model_store import model_folder, verify_models
 from sidewalk_panorama_tools.geometry import label_view
 import cv2
 import hmac
@@ -75,35 +76,20 @@ accuracy_mappings = {label_type: json.load(open(f"accuracy_mappings/{label_type}
 ACCURACY_MAPS_PROVENANCE = "accuracy_mappings/provenance.json"
 
 
-def hub_accuracy_map(entry, label_type):
-    """Local path of the HUB_ACCURACY_MAP at a validator's pinned revision, from the HuggingFace cache (downloaded
-    first unless HF_HUB_OFFLINE is set); RuntimeError naming the validator if it cannot be had."""
-    from huggingface_hub import hf_hub_download  # here, so importing main needs no huggingface_hub
-    revision = pinned_revision(entry, f"validator {label_type}")
-    try:
-        return hf_hub_download(f"projectsidewalk/{entry['model_id']}", HUB_ACCURACY_MAP, revision=revision)
-    except Exception as e:
-        raise RuntimeError(f"validator {label_type}: cannot get {HUB_ACCURACY_MAP} at revision {revision} "
-                           f"({type(e).__name__}: {e}); in the container it comes from the HuggingFace cache that "
-                           "download_hf_models.py fills at build time, so rebuild the image") from e
-
-
 def check_accuracy_maps(label_types=VALIDATOR_LABEL_TYPES, provenance_path=ACCURACY_MAPS_PROVENANCE):
     """Raises RuntimeError unless every accuracy map is the one fitted for the validator revision MODEL_MAP pins, and
     is well formed: both verdicts, ascending confidence keys in [0.5, 1], non-decreasing accuracies in [0, 1].
 
     Per label type these must agree: the file's SHA-256, MODEL_MAP's ``accuracy_map_sha256``, the SHA-256 of the
-    HUB_ACCURACY_MAP held by the pinned HuggingFace revision, and the ``validator_revision`` + ``sha256`` +
+    MODEL_ACCURACY_MAP in the validator's own folder, and the ``validator_revision`` + ``sha256`` +
     ``model_id`` + ``training_date`` recorded for that map in ``accuracy_mappings/provenance.json`` against the
     entry; and every verdict the provenance lists under ``hold_back`` must stay at or below HOLD_BACK_CAP in the map.
     Called by load_models(), so re-pinning other weights without refitting the map, swapping a map (even with every
     in-repo hash updated to match), or shipping an uncapped map for a held-back verdict stops the process at startup
     instead of serving an accuracy (or a Disagree vote) that was not decided.
 
-    The hub map comes from hf_hub_download at the pinned commit, which returns the cached copy without contacting
-    HuggingFace when there is one. In the container (HF_HUB_OFFLINE=1) it is the copy the image build downloaded and
-    checked, and a missing one is a startup error; outside it, the map downloads like the weights do (an ~11 KB file,
-    just before the weights themselves). The tests stub huggingface_hub (tests/conftest.py).
+    The folder's map is covered by the same pinned manifest as the weights (model_store.verify_models(), which
+    load_models() runs first), so it is the map those weights were published with.
     """
     with open(provenance_path) as f:
         provenance = json.load(f).get("maps", {})
@@ -148,7 +134,8 @@ def check_accuracy_maps(label_types=VALIDATOR_LABEL_TYPES, provenance_path=ACCUR
                                    f"back (cap {HOLD_BACK_CAP}): the map is not the capped one, refit it with "
                                    f"--hold-back {verdict} or drop the hold-back from the provenance on purpose")
         # Last, so a map that is malformed or uncapped is reported as such; the in-repo hashes are already known to agree.
-        check_hub_accuracy_map(hub_accuracy_map(entry, label_type), entry, f"validator {label_type}")
+        what = f"validator {label_type}"
+        check_model_accuracy_map(model_folder(entry, what) / MODEL_ACCURACY_MAP, entry, what)
 
 with open('API_VERSION', 'r') as file:
     API_VERSION = file.read().strip()
@@ -165,6 +152,7 @@ def load_models():
         print("No GPU found. Check the GPU driver and that the container was started with --gpus all, "
               "or set SIDEWALK_ALLOW_CPU=1 to run on the CPU.", file=sys.stderr)
         sys.exit(3)
+    verify_models()
     check_accuracy_maps()
     # Imported here, not at the top, so tests can import this module without transformers or the submodule.
     from sidewalk_ai_api.tagger import ImageTagger
