@@ -1,0 +1,50 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 13 * * 1"   # weekly: the hub check below can start failing with no commit here
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"   # the base image's (see CLAUDE.md, Dependencies)
+      # The served versions of what the tests import, read from requirements.txt so the two can't drift. torch comes from
+      # the CPU index, which has the same release without 3 GB of CUDA. The models, transformers and the image are not
+      # needed: tests/conftest.py stands in for them.
+      - name: Install the pinned packages the tests use
+        run: |
+          pin() { grep -iE "^$1( @ |==)" requirements.txt; }
+          pip install --index-url https://download.pytorch.org/whl/cpu "$(pin torch)"
+          pip install pytest "$(pin numpy)" "$(pin pillow)" "$(pin flask)" "$(pin requests)"
+          # --no-deps as in the Dockerfile: opencv-python 4.12 declares numpy<2.3 but runs with the newer pin.
+          pip install --no-deps "$(pin opencv-python)" "$(pin sidewalk-panorama-tools)"
+      - run: python -m pytest -q
+
+  # Each validator revision in model_map.py must be published with the accuracy map this repo serves for it. The unit
+  # tests check that against a committed record; this asks HuggingFace (five 11 KB files, no weights, no token).
+  hub-maps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install "$(grep -E '^huggingface.hub==' requirements.txt)"
+      - run: python regression/check_hub_maps.py
