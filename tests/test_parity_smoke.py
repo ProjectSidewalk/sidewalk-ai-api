@@ -184,7 +184,7 @@ def test_one_judged_row_off_fails_and_an_unjudged_one_does_not(smoke):
 def test_the_response_checks_count(smoke):
     """A wrong revision or accuracy fails the run although every probability is right; so do errors and a downloaded
     image."""
-    assert smoke(expected, lambda row, resp: {**resp, "validation_estimated_accuracy": 0.123})[0] == 1
+    assert smoke(expected, lambda row, resp: {**resp, "validation_estimated_accuracy": abs(resp["validation_estimated_accuracy"] - 1e-4)})[0] == 1
     assert smoke(expected, lambda row, resp: {"error": "validation error"})[0] == 1
     assert smoke(expected, lambda row, resp: {**resp, "validator_revision": "0" * 40})[0] == 1
     assert smoke(expected, lambda row, resp: {**resp, "image_source": "download"})[0] == 1
@@ -278,7 +278,7 @@ def test_committed_rows_are_for_the_served_models_and_maps():
     assert prov["generated_on"]["panorama_sha256"] == PANO_SHA256
     with open(be.POINTS, newline="") as f:
         points = {r["point_id"]: (float(r["x_norm"]), float(r["y_norm"])) for r in csv.DictReader(f)}
-    assert {r["point_id"]: (float(r["x"]), float(r["y"])) for r in rows} == points
+    assert {(r["point_id"], float(r["x"]), float(r["y"])) for r in rows} == {(pid, *xy) for pid, xy in points.items()}
     text = lambda angle: "" if angle is None else str(angle)
     cases = {(pid, pose, *map(text, angles), "0.95", t) for pid in points for t in MAPS
              for pose, angles in be.POSES.items() if pose != "roll1_only"}
