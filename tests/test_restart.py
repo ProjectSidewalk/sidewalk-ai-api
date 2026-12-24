@@ -17,7 +17,7 @@ START = "docker start sidewalk-ai-api"
 RESTART = "docker restart -t 30 sidewalk-ai-api"
 
 # Each stand-in first reads the test's settings from a file, because the scripts themselves run without them.
-# docker inspect, curl and flock fail on any other arguments than the ones the real commands need.
+# docker inspect, curl, flock and loginctl fail on any other arguments than the ones the real commands need.
 # `timeout` sets TIMED, so that a command that could hang and was called without it is logged as "untimed".
 FAKES = {
     "docker": """
@@ -51,7 +51,7 @@ case "$*" in *" http://127.0.0.1:60654/health") printf %s "$HTTP" ;; *) printf 0
     "flock": '[ "$*" = "-n 9" ] || exit 1\n'
              f'exec {shlex.quote(sys.executable)} -ISc "import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)"'
              ' 2>/dev/null',
-    "loginctl": 'echo "$LINGER"; [ -n "$LINGER" ]',
+    "loginctl": '[ "$*" = "show-user $(id -un) -p Linger --value" ] || exit 1\necho "$LINGER"; [ -n "$LINGER" ]',
 }
 
 
@@ -94,6 +94,12 @@ def run(tmp_path):
                    or "start docker" in c]
     run.tmp, run.bin, run.runtime = tmp_path, bin_dir, runtime
     return run
+
+
+def test_watch_names_bash():
+    """It uses {1..12}, which the server's sh doesn't know. On macOS, where sh is bash, the other tests can't tell."""
+    with open(os.path.join(ROOT, "docker_watch.sh")) as f:
+        assert f.readline() == "#!/bin/bash\n"
 
 
 @pytest.mark.parametrize("http", ["200", "000", "401", "502"])
@@ -224,9 +230,12 @@ def test_start_refuses_without_the_store_and_leaves_the_old_container(run):
 
 def test_start_runs_the_container_the_watch_script_expects(run):
     _, acted = run("docker_start.sh")
+    # The old container goes first: a second one can't have its name.
+    assert acted[:2] == ["docker stop -t 30 sidewalk-ai-api", "docker rm -f sidewalk-ai-api"] and len(acted) == 3
     store = run.tmp / "store"
     for option in ("--restart unless-stopped", "--name sidewalk-ai-api", "-p 127.0.0.1:60654:5000",
-                   f"-e SIDEWALK_SCRAPES_DIR={store}", f"-v {store}:{store}:ro"):
+                   f"-e SIDEWALK_SCRAPES_DIR={store}", f"-v {store}:{store}:ro",
+                   "--log-opt max-size=50m --log-opt max-file=5"):
         assert f" {option} " in acted[-1]
     _, acted = run("docker_start.sh", "dev")
     assert " --name sidewalk-ai-api-dev " in acted[-1] and "--restart" not in acted[-1]
