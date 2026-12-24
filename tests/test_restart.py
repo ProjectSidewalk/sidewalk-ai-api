@@ -268,7 +268,8 @@ def test_start_warns_when_a_reboot_would_end_it(run):
     assert run("docker_start.sh", "dev", LINGER="no", CRONTAB="")[0].stderr == ""   # dev isn't meant to survive one
 
 
-@pytest.mark.parametrize("crontab", ["", f"#{CRON_LINE}", f" \t# {CRON_LINE}", "0 4 * * * /bin/true", None])
+@pytest.mark.parametrize("crontab", ["", f"#{CRON_LINE}", f" \t# {CRON_LINE}", "0 4 * * * /bin/true",
+                                     "0 4 * * * /x/backup.sh", None])
 def test_start_warns_when_the_watch_has_no_cron_line(run, crontab):
     settings = {"CRONTAB": crontab or ""}
     if crontab is None:   # no crontab command at all: a PATH with only the stand-ins and what the script needs
