@@ -4,7 +4,7 @@ This document provides a guide to using Project Sidewalk's AI API. We use this i
 
 ## Check the Server
 
-`GET /health` needs no key. It answers `200` with `{"status": "ok", "api_version": "..."}` when the models are loaded and the panorama folder is there, and `503` with `"status": "pano store missing"` when that folder isn't. While the server is down or loading its models, the https proxy answers instead. The server handles one request at a time, so allow a slow answer (up to 2 minutes) before calling it down.
+`GET /health` needs no key. It answers `200` with `{"status": "ok", "api_version": "..."}` when the models are loaded and the panorama folder is there, and `503` with `"status": "pano store missing"` when that folder isn't. Versions before 1.2.6 answer `401`. While the server is down or loading its models, the https proxy answers instead. The server handles one request at a time, so allow a slow answer (up to 2 minutes) before calling it down.
 
 ## Process a Label
 

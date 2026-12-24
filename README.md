@@ -125,21 +125,28 @@ Last checked against the server 2026-10-26. Nothing here is secret; the key neve
      branches, so the production clone stays on `main`.
   6. Put the API key in `~/.sidewalk-ai-api.env` (`chmod 600`). It is the website stages' `SIDEWALK_AI_API_KEY`, so
      to change it, change both at the same time. Get it from the current deployer in person, never by chat or ticket.
-  7. `crontab -e` and add the line from the top of `docker_watch.sh`.
+  7. Run `./docker_start.sh`, wait for the models to load, and check that `curl http://127.0.0.1:60654/health` says
+     `"status": "ok"`. Only then `crontab -e` and add the line from the top of `docker_watch.sh`, with your clone's
+     path. If `/health` says `pano store missing` while the folder is there, the container can't list the folder: fix
+     that first, or the watch will restart production once an hour.
 - **After a reboot.** Docker tries to start the container once, when its daemon starts, and doesn't try again if the
   GPU driver or the panorama folder wasn't there yet. `docker_watch.sh`, run every 5 minutes by cron, starts Docker and
   the container when they are down, waits while the panorama folder is missing, and restarts a container that
-  can't see that folder. It can't help if lingering is off (step 4), and says so. Its messages:
+  can't see that folder, at most once an hour. It can't help if lingering is off (step 4), and says so. Its messages:
   `journalctl -t sidewalk-ai-api-watch`. To check from anywhere:
   `curl https://sidewalk-ai-api.cs.washington.edu/health`. **To keep production down on purpose**, run
   `docker update --restart=no sidewalk-ai-api` before `docker stop`; `./docker_start.sh` undoes that.
+  While the panorama folder is missing, `./docker_start.sh` refuses too, on purpose: the API stays down until it is back.
+- **Handing production to another account.** The old account first removes its cron line, then its container
+  (`docker rm -f sidewalk-ai-api`). Otherwise its watch keeps starting the old container and competes for the port.
 - **Testing a branch first.** In the dev clone, `./docker_build.sh dev && ./docker_start.sh dev` runs a second
   instance beside production (another ~9-10 GB of VRAM; check `nvidia-smi`). `python3 regression/compare.py` then
   sends a fixed set of labels to both and reports every output that changed (its docstring explains the results).
   Remove it with `docker rm -f sidewalk-ai-api-dev`.
 - **Deploying.** In the production clone, on `main`: `git fetch`, then `git log --oneline HEAD..origin/main` to check
   the incoming commits are ones you expect (the build runs whatever you check out), then `git pull`. To deploy a tag
-  instead: `git fetch --tags`, `git log --oneline HEAD..<tag>`, `git checkout <tag>`. Either way, then
+  instead: `git fetch --tags`, `git log --oneline HEAD..<tag>`, `git checkout <tag>` (one from before
+  `docker_watch.sh` existed also turns the watch off). Either way, then
   `./docker_build.sh`, `./docker_start.sh`. Expect a minute or two of 502s while the models load. Check
   `docker logs -f sidewalk-ai-api`. Every response, and every `label_ai_assessment` row on the website, carries
   `api_version` and the model revisions, so the database shows what is live.

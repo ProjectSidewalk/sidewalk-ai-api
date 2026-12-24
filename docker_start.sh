@@ -8,12 +8,6 @@
 # paths must match: the mount puts the folder in the container and SIDEWALK_SCRAPES_DIR tells the app where it is.
 PANOS_DIR=/m-makeabilitylab/makeabilitylab/sidewalk_panos/Panoramas
 
-# Without the panoramas, one that Google no longer has is answered as gone for good, and the website never asks again.
-if [ -z "$(ls "$PANOS_DIR" 2>/dev/null | head -n 1)" ]; then
-  echo "The panorama folder $PANOS_DIR is empty or missing. Is it mounted? Nothing was started or stopped." >&2
-  exit 1
-fi
-
 # Pass "dev" to run a test instance alongside prod: the dev image (from `./docker_build.sh dev`) on port 60655, named so
 # it's easy to remove (`docker rm -f sidewalk-ai-api-dev`), and not restarted on reboot. It needs ~9-10 GB of VRAM on
 # top of prod's. Reach it from another machine with `ssh -L 60655:127.0.0.1:60655 <server>`.
@@ -27,6 +21,12 @@ case "$1" in
     echo "Usage: $0 [dev]" >&2; exit 1 ;;
 esac
 
+# Without the panoramas, one that Google no longer has is answered as gone for good, and the website never asks again.
+if [ -z "$(ls "$PANOS_DIR/" 2>/dev/null | head -n 1)" ]; then
+  echo "The panorama folder $PANOS_DIR is empty or missing. Is it mounted? Nothing was started or stopped." >&2
+  exit 1
+fi
+
 # Give requests in progress up to 30 s to finish.
 docker stop -t 30 $IMAGE >/dev/null 2>&1; docker rm -f $IMAGE >/dev/null 2>&1
 # The log is capped at 5 files of 50 MB: every request writes a line, so without a cap anyone could fill the disk.
@@ -38,7 +38,12 @@ docker run --gpus all --runtime nvidia -d -p 127.0.0.1:$PORT:5000 --name $IMAGE 
       $IMAGE || exit 1
 
 # Rootless Docker stops at logout, and doesn't start at boot, unless the account lingers.
-if [ -z "$1" ] && [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" != yes ]; then
-  echo "WARNING: lingering is off for $(id -un), so production will not survive a reboot." \
-       "Ask CSE IT to run: sudo loginctl enable-linger $(id -un)" >&2
+if [ -z "$1" ]; then
+  case "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" in
+    yes) ;;
+    no)  echo "WARNING: lingering is off for $(id -un), so production will not survive a reboot." \
+              "Ask CSE IT to run: sudo loginctl enable-linger $(id -un)" >&2 ;;
+    *)   echo "WARNING: Could not tell whether lingering is on for $(id -un); without it production will not" \
+              "survive a reboot. Check with: loginctl show-user $(id -un) -p Linger" >&2 ;;
+  esac
 fi
