@@ -52,7 +52,7 @@ store=$(inspect '{{range .Config.Env}}{{println .}}{{end}}' | sed -n 's/^SIDEWAL
 [ -n "$(timeout 20 ls "$store/" 2>/dev/null | head -n 1)" ] ||
   stop_with "The panorama folder $store is empty, missing or not answering; not starting anything."
 
-state=$(inspect '{{.State.Status}}')
+state=$(inspect '{{.State.Status}}') || stop_with "Can't read the state of $NAME; not doing anything."
 case "$state" in
   exited|created)
     echo "$NAME is $state; starting it."
@@ -61,13 +61,15 @@ case "$state" in
     # Only its own 503 leads to a restart. No answer means it is loading its models or busy with a request.
     [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 $URL)" = 503 ] || exit 0
     # A restart that doesn't help would otherwise be repeated on every run, each costing a minute or two of loading.
+    # "! -newermt now" ignores a time in the future, left by a clock that was set back.
     restarted=$XDG_RUNTIME_DIR/$NAME-watch.restarted
-    [ -z "$(find "$restarted" -mmin -60 2>/dev/null)" ] ||
+    [ -z "$(find "$restarted" -mmin -60 ! -newermt now 2>/dev/null)" ] ||
       stop_with "$NAME can't see the panorama folder, though it was restarted less than an hour ago; leaving it." \
         "Can the container list that folder?"
     touch "$restarted" || stop_with "Can't write to $XDG_RUNTIME_DIR; not restarting $NAME."
     echo "$NAME can't see the panorama folder, which is there now; restarting it."
-    timeout 120 docker restart -t 30 $NAME >/dev/null || stop_with "$NAME did not restart." ;;
+    timeout 120 docker restart -t 30 $NAME >/dev/null ||
+      { rm -f "$restarted"; stop_with "$NAME did not restart; trying again next time."; } ;;
   *)
     echo "$NAME is $state." ;;
 esac
