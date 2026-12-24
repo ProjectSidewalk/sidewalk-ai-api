@@ -119,7 +119,8 @@ def test_a_whole_store_file_is_used_unchanged(google, store):
 
 
 @pytest.mark.parametrize("bad, recorded", [
-    (CUT_OFF, (16384, 8192)), (CUT_OFF, None), (PADDED, (13312, 6656)), (PADDED, None), (FULL[:1250], None)])
+    (CUT_OFF, (16384, 8192)), (CUT_OFF, (13312, 6656)), (CUT_OFF, None), (PADDED, (13312, 6656)), (PADDED, (16384, 8192)),
+    (np.zeros_like(FULL), None), (PADDED, None), (FULL[:1250], None)])
 def test_a_wrong_frame_store_file_is_never_used(google, store, caplog, bad, recorded):
     """With or without the recorded size: Google's panorama is used instead, and if it has none there is no panorama at
     all. Either way the log names the file, so the store can be repaired."""
@@ -133,6 +134,14 @@ def test_a_wrong_frame_store_file_is_never_used(google, store, caplog, bad, reco
     pano = Panorama("badpano", path, recorded)
     assert (pano.image_source, pano.failure) == ("download", None)
     assert np.array_equal(pano.panorama_image, cv2.resize(whole[..., ::-1], (8192, 4096), interpolation=cv2.INTER_LINEAR))
+
+
+def test_a_store_that_dropped_off_is_not_a_missing_panorama(google, tmp_path):
+    """An unmounted store is an empty folder. A panorama only it holds must be tried again, not given up."""
+    path = tmp_path / "chicago-il" / "ab" / "abc.jpg"
+    assert Panorama("abc", str(path)).failure == "unavailable"
+    (tmp_path / "chicago-il").mkdir()
+    assert Panorama("abc", str(path)).failure == "missing"
 
 
 def test_an_unreadable_store_file_is_retryable(google, tmp_path):
@@ -187,9 +196,30 @@ def test_a_passing_tile_failure_is_retried(google):
     assert np.array_equal(Panorama("p").panorama_image, whole[..., ::-1])
 
 
-def test_a_download_of_another_frame_is_refused(google):
+def test_a_whole_download_of_another_size_is_used(google):
+    """A whole panorama is good at any size: x and y are fractions of it."""
     google(whole_pano(6656))
-    assert Panorama("p", recorded_size=(16384, 8192)).failure == "unavailable"
+    assert Panorama("p", recorded_size=(16384, 8192)).image_source == "download"
+
+
+@pytest.mark.parametrize("column", [11, 13])
+def test_a_false_black_tile_never_gives_a_narrower_panorama(google, column):
+    """Google answering black once in the walk along the row would end the panorama there; its open seam shows it."""
+    stub = google(whole_pano(8192))
+    real = stub.get
+    monkey = {"left": 1}
+
+    def get(url, **kwargs):
+        response = real(url, **kwargs)
+        if f"&x={column}&y=2&" in url and monkey["left"]:
+            monkey["left"] = 0
+            body = io.BytesIO()
+            Image.new("RGB", (TILE, TILE)).save(body, format="PNG")
+            response.content = body.getvalue()
+        return response
+    stub.get = get
+    pano = Panorama("p")
+    assert pano.panorama_image is None and pano.failure == "unavailable"
 
 
 def test_the_download_stops_at_its_time_budget(google, monkeypatch):

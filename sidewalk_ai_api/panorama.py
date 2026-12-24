@@ -132,7 +132,8 @@ def frame_problem(width, height, recorded_size=None):
 
 
 # How far apart the two edge columns of a panorama may be, in units of the usual step between neighboring columns.
-# On 2,183 store files of known size, every sound one was below 3.0 and every wrong-frame one above 5.8.
+# On 15,552 full-size store files of known size (2026-12), all 201 wrong-frame ones were above 5.8, and all but 3 of the
+# 15,351 sound ones below 4 (99.9% below 2.6). Those 3 are then downloaded instead.
 MAX_SEAM_STEP = 4.0
 
 
@@ -156,16 +157,39 @@ def seam_step(image):
     return float(edge / max(usual, 0.25))  # the floor keeps a flat, featureless image from dividing by zero
 
 
-def store_file_problem(image, recorded_size=None):
-    """Why a decoded store file isn't the whole panorama, or None if it is: its size, then, unless the recorded size
-    has settled it, its seam."""
-    height, width = image.shape[:2]
-    problem = frame_problem(width, height, recorded_size)
-    if problem is None and (recorded_size is None or width < MIN_NATIVE_WIDTH):
+def image_problem(image, recorded_size=None):
+    """Why a decoded image isn't the whole panorama, or None if it is: its size, then its seam.
+
+    The seam is checked even when the size fits the recorded one, since the record was wrong in the same way as the
+    file for some panoramas in the past.
+    """
+    problem = frame_problem(image.shape[1], image.shape[0], recorded_size)
+    if problem is None and not image.any():
+        problem = "it is all black"
+    if problem is None:
         step = seam_step(image)
         if step > MAX_SEAM_STEP:
             problem = f"its edges don't meet (seam step {step:.1f}), so it is cut off or padded"
     return problem
+
+
+def read_store_file(path):
+    """(image, problem) for a path in the pano store, laid out <store>/<city>/<id[:2]>/<id>.jpg: (array, None),
+    (None, None) if there is no such file, or (None, problem) if that can't be told now: the file doesn't decode, or
+    the store has dropped off (an I/O error, or an empty folder where it is mounted)."""
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        store = os.path.dirname(os.path.dirname(os.path.dirname(path)))
+        try:
+            gone = not any(os.scandir(store))
+        except OSError:
+            gone = True
+        return None, f"the pano store {store} is empty or missing" if gone else None
+    except OSError as e:
+        return None, f"{type(e).__name__}: {e}"
+    image = cv2.imread(path)
+    return image, "unreadable" if image is None else None
 
 
 class Panorama:
@@ -173,7 +197,7 @@ class Panorama:
 
     After construction either ``panorama_image`` is set and covers the whole sphere, or it is None and ``failure``
     says why: ``"missing"`` (Google has no such panorama, and the store has no whole copy, so trying again can't help),
-    or ``"unavailable"`` (another try may work: Google didn't answer properly, or the store file couldn't be read).
+    or ``"unavailable"`` (another try may work: Google didn't answer properly, or the store couldn't be read).
 
     Args:
         pano_id (str): the Street View panorama id.
@@ -192,22 +216,24 @@ class Panorama:
         native = None
 
         # Attempt to read a cached image. If there is none, or it isn't the whole panorama, download directly.
-        if cached_image_path is not None and os.path.exists(cached_image_path):
-            cached = cv2.imread(cached_image_path)
-            problem = "unreadable" if cached is None else store_file_problem(cached, recorded_size)
-            if problem is None:
+        if cached_image_path is not None:
+            cached, problem = read_store_file(cached_image_path)
+            unreadable = problem is not None
+            if cached is not None:
+                problem = image_problem(cached, recorded_size)
+            if problem is not None:
+                logger.warning("Bad store file for panorama %s: %s (%s); trying Google", pano_id, problem,
+                               cached_image_path)
+            elif cached is not None:
                 native = cached.shape[1], cached.shape[0]
                 self.panorama_image = cv2.resize(cached, (8192, 4096), interpolation=cv2.INTER_LINEAR)
                 self.image_source = "cache"
-            else:
-                unreadable = cached is None
-                logger.warning("Bad store file for panorama %s: %s (%s); trying Google", pano_id, problem,
-                               cached_image_path)
 
         if self.panorama_image is None:
             try:
                 image = self._fetch_panorama()
-                problem = None if image is None else frame_problem(image.shape[1], image.shape[0], recorded_size)
+                # Only its own shape and seam: a whole panorama is good at any size, and Google's is the current one.
+                problem = None if image is None else image_problem(image)
                 if image is None:
                     self.failure = "unavailable" if unreadable else "missing"
                 elif problem:

@@ -207,7 +207,7 @@ CITY_PATTERN = re.compile(r"[a-z0-9-]{1,64}")
 # (Apache's while this server is down) as a passing failure. Keep the two in step.
 PANO_FETCH_FAILED = "Failed to fetch panorama"
 # Sent with a 503, which the website treats as a passing failure, so the label is tried again another night: Google
-# didn't answer properly, or the store file couldn't be read. A panorama Google no longer has, whose store file is cut
+# didn't answer properly, or the store couldn't be read. A panorama Google no longer has, whose store file is cut
 # off (issue #32), gets the 502 above: nothing can repair it, and retrying such labels would crowd the nightly queue.
 PANO_UNAVAILABLE = "Panorama temporarily unavailable"
 
