@@ -203,8 +203,8 @@ def test_a_narrower_store_file_with_a_step_at_its_seam_is_not_used(google, store
 
 @pytest.mark.parametrize("share", [0.15, 0.3, 0.6, 0.9, 0.999])
 def test_a_store_file_cut_short_is_never_used(google, tmp_path, caplog, share):
-    """An interrupted copy can be made again, so the label is tried again. The pinned OpenCV 4 decodes it, with grey
-    below; OpenCV 5 refuses it, so only the log tells that the end marker was missed."""
+    """An interrupted copy can be made again, so the label is tried again. ``cv2.imdecode`` refuses it too, so only the
+    log tells that the end marker was missed; ``cv2.imread`` would give an image that is grey below the cut."""
     path = tmp_path / "pano.jpg"
     body = cv2.imencode(".jpg", FULL)[1].tobytes()
     path.write_bytes(body[:int(len(body) * share)])

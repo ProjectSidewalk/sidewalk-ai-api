@@ -9,7 +9,7 @@ Run from the repo root, in a venv with only the CPU packages (no model downloads
         "sidewalk-panorama-tools @ git+https://github.com/ProjectSidewalk/sidewalk-panorama-tools@<pin in requirements.txt>"
     .venv/bin/pytest -q
 
-Keep OpenCV at the version in requirements.txt: it reads a cut-short JPEG, where 5.x refuses it.
+Keep OpenCV at the version in requirements.txt: 5.x resizes a panorama differently (CLAUDE.md, "Dependencies").
 """
 
 import hashlib

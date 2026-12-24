@@ -265,7 +265,7 @@ def read_store_file(path):
     except OSError as e:
         return None, f"{type(e).__name__}: {e}"
     if data[:2] == b"\xff\xd8" and not jpeg_is_whole(data):
-        return None, "cut short: no JPEG end marker"  # OpenCV would decode it, with gray for the missing part
+        return None, "cut short: no JPEG end marker"  # imdecode refuses it too, but imread would fill in gray
     image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR) if data else None
     return image, "unreadable" if image is None else None
 
