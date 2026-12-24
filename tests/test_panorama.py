@@ -34,10 +34,10 @@ PADDED = np.zeros_like(FULL)           # and for some 13312 px ones
 PADDED[:1664, :3328] = whole_pano(3328)
 
 
-def with_seam_step(whole):
+def with_seam_step(whole, drift=0.25):
     """A whole panorama whose exposure drifts around the circle, so that its edges don't match although nothing is
     missing."""
-    return np.clip(whole * np.linspace(0.75, 1.25, whole.shape[1])[None, :, None], 20, 255).astype(np.uint8)
+    return np.clip(whole * np.linspace(1 - drift, 1 + drift, whole.shape[1])[None, :, None], 20, 255).astype(np.uint8)
 
 
 class Google:
@@ -118,6 +118,23 @@ def test_seam_step_tells_whole_panoramas_from_wrong_frames():
     assert np.isfinite(seam_step(np.full((4096, 8192, 3), 80, dtype=np.uint8)))
 
 
+def test_the_seam_limit_lies_between_sound_and_wrong_frame_files():
+    """Of 15,552 store files, the sound ones without a missing tile at an edge scored up to 3.9 and the wrong-frame
+    ones from 5.8."""
+    sound, wrong = with_seam_step(FULL, 0.02), with_seam_step(FULL, 0.04)
+    assert 3.0 < seam_step(sound) < 3.9 and 4.5 < seam_step(wrong) < 5.8
+    assert pano_module.image_problem(sound) is None
+    assert "edges don't meet" in pano_module.image_problem(wrong)
+
+
+def test_a_low_contrast_panorama_is_not_blank():
+    """Fog, say: rows that are almost one color are still picture."""
+    faint = np.round((FULL - FULL.mean()) / 14 + 120).astype(np.uint8)
+    spread = np.ptp(faint[512:1536], axis=1)
+    assert pano_module.MAX_ROW_SPREAD < spread.min() and np.median(spread) <= 12
+    assert pano_module.image_problem(faint) is None
+
+
 def test_a_blank_middle_is_a_problem():
     """Filler in the middle rows: both edges are filler too, so the seam alone would look closed."""
     grey_below = FULL.copy()
@@ -163,6 +180,10 @@ def full_width(monkeypatch):
     monkeypatch.setattr(pano_module, "MAX_STORE_WIDTH", 4096)
 
 
+def test_only_googles_widest_panoramas_are_exempt_from_the_seam_check():
+    assert pano_module.MAX_STORE_WIDTH == 16384   # a 13312 px file can be a cut-off 16384 px panorama
+
+
 def test_a_full_width_store_file_with_a_step_at_its_seam_is_used(google, store, full_width):
     """A file of Google's largest size with picture at both its edges has the right frame, so its label isn't given up
     when Google no longer has the panorama. 3 of 15,552 store files are like that, with a black tile at an edge."""
@@ -181,23 +202,24 @@ def test_a_narrower_store_file_with_a_step_at_its_seam_is_not_used(google, store
 
 
 @pytest.mark.parametrize("share", [0.15, 0.3, 0.6, 0.9, 0.999])
-def test_a_store_file_cut_short_is_never_used(google, tmp_path, share):
-    """An interrupted copy decodes, with grey below. It can be copied again, so the label is tried again."""
+def test_a_store_file_cut_short_is_never_used(google, tmp_path, caplog, share):
+    """An interrupted copy can be made again, so the label is tried again. The pinned OpenCV 4 decodes it, with grey
+    below; OpenCV 5 refuses it, so only the log tells that the end marker was missed."""
     path = tmp_path / "pano.jpg"
     body = cv2.imencode(".jpg", FULL)[1].tobytes()
     path.write_bytes(body[:int(len(body) * share)])
-    assert Panorama("p", str(path)).failure == "unavailable"
+    assert Panorama("p", str(path)).failure == "unavailable" and "cut short" in caplog.text
     google(whole_pano(8192))
     assert Panorama("p", str(path)).image_source == "download"
 
 
-def test_the_jpeg_end_marker_is_told_from_other_bytes(google, tmp_path):
+def test_the_jpeg_end_marker_is_told_from_other_bytes(google, tmp_path, caplog):
     """A thumbnail in the header has a marker of its own, and anything may follow the real one."""
     path = tmp_path / "pano.jpg"
     body = cv2.imencode(".jpg", FULL)[1].tobytes()
     header = b"\xff\xe1\x00\x0cExif\x00\x00\xff\xd8\xff\xd9"
     path.write_bytes(body[:2] + header + body[2:40000])
-    assert Panorama("p", str(path)).failure == "unavailable"
+    assert Panorama("p", str(path)).failure == "unavailable" and "cut short" in caplog.text
     path.write_bytes(body[:2] + header + body[2:] + bytes(70000))
     assert Panorama("p", str(path)).image_source == "cache"
 
@@ -232,6 +254,7 @@ def test_a_store_that_dropped_off_is_not_a_missing_panorama(google, tmp_path):
     """An unmounted store is an empty folder. A panorama only it holds must be tried again, not given up."""
     path = tmp_path / "chicago-il" / "ab" / "abc.jpg"
     assert Panorama("abc", str(path)).failure == "unavailable"
+    assert Panorama("abc", str(tmp_path / "gone" / "chicago-il" / "ab" / "abc.jpg")).failure == "unavailable"
     (tmp_path / "chicago-il").mkdir()
     assert Panorama("abc", str(path)).failure == "missing"
 
@@ -269,7 +292,7 @@ def test_a_black_floor_stays_part_of_the_panorama(google, floor):
     assert np.array_equal(Panorama("p").panorama_image[:floor], whole[:floor, :, ::-1])
 
 
-@pytest.mark.parametrize("dark_rows", [0, 1, 20])
+@pytest.mark.parametrize("dark_rows", [0, 1, 20, 66, 200])
 def test_an_old_panorama_is_the_exact_frame_at_zoom_3(google, dark_rows):
     """Google fills the rest of its last tiles with the panorama's first 256 columns, which are not part of it."""
     whole = whole_pano(3328)
@@ -278,6 +301,15 @@ def test_an_old_panorama_is_the_exact_frame_at_zoom_3(google, dark_rows):
     pano = Panorama("p", recorded_size=(3328, 1664))
     assert pano.image_source == "download"
     assert np.array_equal(pano.panorama_image, cv2.resize(whole[..., ::-1], (8192, 4096), interpolation=cv2.INTER_LINEAR))
+
+
+def test_a_download_whose_width_cannot_be_told_is_retryable():
+    """With no contrast and a black floor, it matches a repeat of its own first columns at any width."""
+    canvas = np.full((4096, 8192, 3), 90, dtype=np.uint8)
+    assert pano_module.panorama_width(canvas) == 8192
+    canvas[3900:] = 0
+    with pytest.raises(pano_module.TileUnavailable, match="width can't be told"):
+        pano_module.panorama_width(canvas)
 
 
 @pytest.mark.parametrize("cell", [(0, 3), (15, 3)])
@@ -323,7 +355,7 @@ def test_the_walk_stops_at_the_widest_panorama(google):
 
 
 @pytest.mark.parametrize("cell", [(5, 2), (9, 2), (15, 2), (3, 6), (15, 7)])
-@pytest.mark.parametrize("answer", ["forever", 503, 429])
+@pytest.mark.parametrize("answer", ["forever", 503, 429, 403])
 def test_a_tile_google_does_not_answer_for_never_gives_a_panorama(google, cell, answer):
     """Not a missing panorama (the website would never try the label again), not one cut off at that tile, and not one
     with a black hole in it."""

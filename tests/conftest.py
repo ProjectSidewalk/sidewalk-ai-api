@@ -5,9 +5,11 @@ huggingface_hub is a stand-in too (FakeHub), serving the hub's accuracy maps as 
 Run from the repo root, in a venv with only the CPU packages (no model downloads, no network):
 
     python3 -m venv .venv
-    .venv/bin/pip install numpy torch opencv-python-headless pillow flask requests pytest \\
+    .venv/bin/pip install numpy torch opencv-python-headless==4.12.0.88 pillow flask requests pytest \\
         "sidewalk-panorama-tools @ git+https://github.com/ProjectSidewalk/sidewalk-panorama-tools@<pin in requirements.txt>"
     .venv/bin/pytest -q
+
+Keep OpenCV at the version in requirements.txt: it reads a cut-short JPEG, where 5.x refuses it.
 """
 
 import hashlib

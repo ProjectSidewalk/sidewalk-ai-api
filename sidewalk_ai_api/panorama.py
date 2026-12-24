@@ -95,8 +95,9 @@ DOWNLOAD_BUDGET = 45
 # How far, in gray levels, a repeat of the panorama's first columns may be from them. 14 old panoramas (2026-12): 0.05 to
 # 0.82, against 8 or more for any other columns.
 MAX_REPEAT_DIFFERENCE = 2
-# How many black rows of its own such a panorama may end in for the repeat to be found.
-MAX_DARK_ROWS = 64
+# Where such a repeat may start, in columns, before the panorama's width counts as unknown: a scene with almost no
+# contrast matches itself everywhere.
+MAX_WIDTH_DOUBT = 32
 
 
 class TileUnavailable(Exception):
@@ -211,6 +212,31 @@ def image_problem(image, recorded_size=None, max_width=None):
     if step > MAX_SEAM_STEP and not whole_circle:
         return f"its edges don't meet (seam step {step:.1f}), so it is cut off or padded"
     return None
+
+
+def panorama_width(canvas):
+    """The width of the panorama in a canvas of whole tiles, where it starts at the top left; its height is half that.
+
+    A panorama that ends inside a tile is followed by black below it and, on its right, by a repeat of its own first
+    columns up to the tile's end (a 3328 px one comes as 3584 px). Black at the bottom may also be the panorama's own,
+    so only the repeat tells its width. Raises TileUnavailable if that can't be told, or if there is no picture.
+    """
+    width = canvas.shape[1]
+    filled = np.flatnonzero(canvas.max(axis=(1, 2)) > MAX_FILLER)
+    if not len(filled):
+        raise TileUnavailable("every tile is black now")
+    bottom = int(filled[-1]) + 1
+    if 2 * bottom > width - 16:  # its height fits, to within a repeat too narrow to matter
+        return width
+    rows = np.ascontiguousarray(canvas[:bottom:8])
+    repeats = {start: cv2.absdiff(rows[:, start:], rows[:, :width - start]).mean()
+               for start in range(width - TILE_SIZE + 2, width - 14, 2)}
+    starts = [start for start, difference in repeats.items() if difference < MAX_REPEAT_DIFFERENCE]
+    if not starts:
+        return width
+    if starts[-1] - starts[0] > MAX_WIDTH_DOUBT:
+        raise TileUnavailable("its width can't be told: it has almost no contrast")
+    return min(starts, key=repeats.get)
 
 
 def jpeg_is_whole(data):
@@ -376,22 +402,7 @@ class Panorama:
             if tile is not None:
                 canvas[y * TILE_SIZE:(y + 1) * TILE_SIZE, x * TILE_SIZE:(x + 1) * TILE_SIZE] = tile
 
-        # Cut what pads the last column and row of tiles. The frame starts at the top left and is 2:1, so its width
-        # gives its height: black at the panorama's own bottom edge stays part of it.
-        filled = canvas.max(axis=2) > MAX_FILLER
-        if not filled.any():
-            raise TileUnavailable("every tile is black now")
-        right, bottom = (int(np.flatnonzero(filled.any(axis=axis))[-1]) + 1 for axis in (0, 1))
-        width = min(max(right, 2 * bottom), canvas.shape[1])
-        # On the right the padding is not black when the panorama ends inside a tile: Google repeats the panorama's
-        # first columns there (a 3328 px one comes as 3584 px). The repeat starts at 2 * bottom, or a little further
-        # right if the panorama's own last rows are black.
-        def difference(start):
-            return cv2.absdiff(canvas[:bottom, start:width], canvas[:bottom, :width - start]).mean()
-        starts = range(max(2 * bottom, width - TILE_SIZE + 2), min(2 * bottom + 2 * MAX_DARK_ROWS + 1, width), 2)
-        start = min(starts, key=difference, default=None)
-        if start is not None and difference(start) < MAX_REPEAT_DIFFERENCE:
-            width = start
+        width = panorama_width(canvas)
         return cv2.cvtColor(canvas[:width // 2, :width], cv2.COLOR_RGB2BGR)
 
     def get_equi(self):
