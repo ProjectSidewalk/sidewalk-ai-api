@@ -1,0 +1,197 @@
+"""Panorama loading: only an image of the whole panorama is ever used (issue #32).
+
+A synthetic panorama stands in for the store's files and, cut into tiles, for Google's tile server, so nothing here
+touches the network."""
+
+import io
+import types
+
+import cv2
+import numpy as np
+import pytest
+from PIL import Image
+
+from sidewalk_ai_api import panorama as pano_module
+from sidewalk_ai_api.panorama import Panorama, frame_problem, seam_step
+
+TILE = 512
+
+
+def whole_pano(width):
+    """A textured (width / 2, width, 3) panorama whose left and right edges meet, never black."""
+    xx = np.arange(width) * 2 * np.pi / width
+    yy = np.arange(width // 2)[:, None] / width
+    wave = np.sin(7 * xx) + 0.6 * np.sin(23 * xx + 9 * yy) + 0.4 * np.cos(61 * xx - 20 * yy) + yy
+    image = (110 + 35 * wave)[..., None] * [1.0, 0.9, 0.8]
+    noise = np.random.default_rng(0).normal(0, 2, image.shape)
+    return np.clip(image + noise, 20, 255).astype(np.uint8)
+
+
+# At a quarter of the real sizes, to keep the tests quick; every check is about proportions.
+FULL = whole_pano(4096)
+CUT_OFF = FULL[:1664, :3328]           # what the store holds for some 16384 px panoramas
+PADDED = np.zeros_like(FULL)           # and for some 13312 px ones
+PADDED[:1664, :3328] = whole_pano(3328)
+
+
+class Google:
+    """Stands in for the shared session: serves ``pano`` as zoom-4 tiles, black past its edge as Google does.
+    ``answers`` maps (x, y) to a list of statuses or exceptions given before the real tile."""
+    def __init__(self, pano=None, answers=None, zoom=4):
+        self.pano, self.answers, self.zoom, self.calls = pano, answers or {}, zoom, 0
+
+    def get(self, url, **kwargs):
+        self.calls += 1
+        query = dict(part.split("=") for part in url.split("?")[1].split("&"))
+        x, y = int(query["x"]), int(query["y"])
+        queue = self.answers.get((x, y), [])
+        if queue:
+            answer = queue[0] if len(queue) == 1 and queue[0] == "forever" else queue.pop(0)
+            if answer == "forever":
+                raise TimeoutError("read timed out")
+            if isinstance(answer, Exception):
+                raise answer
+            return types.SimpleNamespace(status_code=answer, content=b"")
+        tile = np.zeros((TILE, TILE, 3), dtype=np.uint8)
+        if self.pano is not None and int(query["zoom"]) == self.zoom:
+            part = self.pano[y * TILE:(y + 1) * TILE, x * TILE:(x + 1) * TILE]
+            tile[:part.shape[0], :part.shape[1]] = part
+        body = io.BytesIO()
+        Image.fromarray(tile).save(body, format="PNG")
+        return types.SimpleNamespace(status_code=200, content=body.getvalue())
+
+
+@pytest.fixture
+def google(monkeypatch):
+    """Installs a Google stand-in: google(pano, answers) -> the stand-in. Without a call, Google has nothing."""
+    monkeypatch.setattr(pano_module, "TILE_RETRY_WAIT", 0)
+
+    def install(pano=None, answers=None, zoom=4):
+        stub = Google(pano, answers, zoom)
+        monkeypatch.setattr(pano_module, "SESSION", stub)
+        return stub
+
+    install()
+    return install
+
+
+@pytest.fixture
+def store(tmp_path):
+    def save(image):
+        path = str(tmp_path / "pano.jpg")
+        cv2.imwrite(path, image, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        return path
+    return save
+
+
+# --- frame checks ----------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("width, height, recorded, ok", [
+    (16384, 8192, None, True), (13312, 6656, None, True),
+    (16384, 8192, (16384, 8192), True), (13312, 6656, (13312, 6656), True),
+    (8192, 4096, (16384, 8192), True), (4096, 2048, (16384, 8192), True),   # smaller copies of the whole panorama
+    (13312, 6656, (3328, 1664), True), (6656, 3328, (13312, 6656), True),
+    (13312, 6656, (16384, 8192), False),                                     # cut off
+    (16384, 8192, (13312, 6656), False), (16384, 8192, (3328, 1664), False),  # padded with black
+    (8192, 4096, (13312, 6656), False),
+    (13312, 8192, None, False), (16384, 6656, (16384, 8192), False), (100, 0, None, False),
+])
+def test_frame_problem(width, height, recorded, ok):
+    assert (frame_problem(width, height, recorded) is None) is ok
+
+
+def test_seam_step_tells_whole_panoramas_from_wrong_frames():
+    assert seam_step(FULL) < 2 and seam_step(whole_pano(3328)) < 2
+    assert seam_step(CUT_OFF) > pano_module.MAX_SEAM_STEP
+    assert seam_step(PADDED) > pano_module.MAX_SEAM_STEP
+    assert np.isfinite(seam_step(np.full((4096, 8192, 3), 80, dtype=np.uint8)))
+
+
+# --- the store ------------------------------------------------------------------------------------------------------
+
+def test_a_whole_store_file_is_used_unchanged(google, store):
+    stub, path = google(), store(FULL)
+    pano = Panorama("p", path, (16384, 8192))
+    assert (pano.image_source, pano.failure, stub.calls) == ("cache", None, 0)
+    expected = cv2.resize(cv2.imread(path), (8192, 4096), interpolation=cv2.INTER_LINEAR)
+    assert np.array_equal(pano.panorama_image, expected)
+
+
+@pytest.mark.parametrize("bad, recorded", [
+    (CUT_OFF, (16384, 8192)), (CUT_OFF, None), (PADDED, (13312, 6656)), (PADDED, None), (FULL[:1250], None)])
+def test_a_wrong_frame_store_file_is_never_used(google, store, caplog, bad, recorded):
+    """With or without the recorded size: with nothing at Google the label can wait, and with a panorama there, that is
+    used instead. Either way the log names the panorama, so the store can be repaired."""
+    path = store(bad)
+    pano = Panorama("badpano", path, recorded)
+    assert pano.panorama_image is None and pano.failure == "unavailable"
+    assert "badpano" in caplog.text and path in caplog.text
+
+    whole = whole_pano(6656 if bad is PADDED else 8192)
+    google(whole)
+    pano = Panorama("badpano", path, recorded)
+    assert (pano.image_source, pano.failure) == ("download", None)
+    assert np.array_equal(pano.panorama_image, cv2.resize(whole[..., ::-1], (8192, 4096), interpolation=cv2.INTER_LINEAR))
+
+
+def test_an_unreadable_store_file_is_retryable(google, tmp_path):
+    path = tmp_path / "pano.jpg"
+    path.write_bytes(b"not a jpeg")
+    assert Panorama("p", str(path)).failure == "unavailable"
+
+
+# --- the download ---------------------------------------------------------------------------------------------------
+
+def test_no_such_panorama_is_missing(google):
+    assert Panorama("p").failure == "missing"
+    google(answers={(5, 2): [400, 400]})
+    assert Panorama("p").failure == "missing"
+
+
+@pytest.mark.parametrize("width", [8192, 6656, 3648])  # the last ends inside a tile, both ways
+def test_a_download_is_the_exact_frame(google, width):
+    whole = whole_pano(width)
+    google(whole)
+    image = Panorama.__new__(Panorama)
+    image.pano_id = "p"
+    assert np.array_equal(image._fetch_panorama(), whole[..., ::-1])
+
+
+def test_a_black_floor_stays_part_of_the_panorama(google):
+    """Some panoramas are black at the bottom; cropping that away would stretch the rest."""
+    whole = whole_pano(8192)
+    whole[3500:] = 0
+    google(whole)
+    assert np.array_equal(Panorama("p").panorama_image[:3500], whole[:3500, :, ::-1])
+
+
+def test_an_old_panorama_is_taken_at_zoom_3(google):
+    google(whole_pano(3328), zoom=3)
+    assert Panorama("p", recorded_size=(3328, 1664)).image_source == "download"
+
+
+@pytest.mark.parametrize("cell", [(5, 2), (9, 2), (15, 2), (3, 6), (15, 7)])
+@pytest.mark.parametrize("answer", ["forever", 503, 429])
+def test_a_tile_google_does_not_answer_for_never_gives_a_panorama(google, cell, answer):
+    """Not a missing panorama (the website would never try the label again), not one cut off at that tile, and not one
+    with a black hole in it."""
+    google(whole_pano(8192), {cell: ["forever"] if answer == "forever" else [answer] * 10})
+    pano = Panorama("p")
+    assert pano.panorama_image is None and pano.failure == "unavailable"
+
+
+def test_a_passing_tile_failure_is_retried(google):
+    whole = whole_pano(8192)
+    google(whole, {(5, 2): [503], (9, 2): [TimeoutError()], (3, 6): [500, 500]})
+    assert np.array_equal(Panorama("p").panorama_image, whole[..., ::-1])
+
+
+def test_a_download_of_another_frame_is_refused(google):
+    google(whole_pano(6656))
+    assert Panorama("p", recorded_size=(16384, 8192)).failure == "unavailable"
+
+
+def test_the_download_stops_at_its_time_budget(google, monkeypatch):
+    monkeypatch.setattr(pano_module, "DOWNLOAD_BUDGET", -1)
+    stub = google(whole_pano(8192))
+    assert Panorama("p").failure == "unavailable" and stub.calls == 0

@@ -155,12 +155,3 @@ def test_sampling_grid_wraps_x():
     view, _ = label_view(0.0, 0.5, 90, 64)
     sx, _ = sampling_grid(view, None, 1024, 512)
     assert sx.min() >= 0 and sx.max() < 1024
-
-
-def test_download_crop_keeps_last_row_and_column():
-    """Panorama._crop trims a black border to the exact non-black box (the download path then resizes it)."""
-    from sidewalk_ai_api.panorama import Panorama
-    img = np.zeros((70, 130, 3), dtype=np.uint8)
-    img[5:65, 10:120] = 200  # a 60 x 110 non-black block
-    pano = Panorama.__new__(Panorama)
-    assert pano._crop(img).shape == (60, 110, 3)

@@ -206,6 +206,12 @@ CITY_PATTERN = re.compile(r"[a-z0-9-]{1,64}")
 # SidewalkWebpage's AiService matches this exact message to stop retrying the label for good, and treats any other 502
 # (Apache's while this server is down) as a passing failure. Keep the two in step.
 PANO_FETCH_FAILED = "Failed to fetch panorama"
+# Sent with a 503, which the website treats as a passing failure, so the label is tried again another night: Google
+# didn't answer properly, or the only copy is a store file that isn't the whole panorama (issue #32).
+PANO_UNAVAILABLE = "Panorama temporarily unavailable"
+
+# Bounds for the optional pano_width and pano_height; Street View panoramas are 16384 px wide at most.
+MAX_PANO_WIDTH = 65536
 
 
 # Rig-tilt correction (docs/API_USAGE.md, "Camera pose and tilt correction"). The default beta is the fraction of the
@@ -280,6 +286,16 @@ def parse_tilt_fields():
     return camera_pitch, camera_roll, tilt_beta, coord_frame
 
 
+def parse_recorded_size():
+    """The panorama's (width, height) from the optional pano_width and pano_height fields, or None if either is absent.
+
+    Example: pano_width=16384, pano_height=8192 -> (16384, 8192).
+    """
+    width = parse_float("pano_width", nan_is_none=True, lo=1, hi=MAX_PANO_WIDTH)
+    height = parse_float("pano_height", nan_is_none=True, lo=1, hi=MAX_PANO_WIDTH)
+    return None if width is None or height is None else (int(width), int(height))
+
+
 # The WebP quality the training crops were written with (sidewalk-validator-ai data_generation.save_webp).
 WEBP_QUALITY = 95
 
@@ -310,6 +326,7 @@ def process():
         return jsonify({"error": f"Invalid label_type. Choose from {VALIDATOR_LABEL_TYPES}"}), 400
 
     camera_pitch, camera_roll, tilt_beta, coord_frame = parse_tilt_fields()
+    recorded_size = parse_recorded_size()
 
     panorama_id = request.form["panorama_id"]
     if not PANORAMA_ID_PATTERN.fullmatch(panorama_id):
@@ -324,9 +341,11 @@ def process():
         cached_image_path = os.path.join(SCRAPES_DIR, city, panorama_id[:2], f"{panorama_id}.jpg")
 
     with timed("pano"):
-        panorama = Panorama(panorama_id, cached_image_path=cached_image_path)
+        panorama = Panorama(panorama_id, cached_image_path=cached_image_path, recorded_size=recorded_size)
     g.pano_source = panorama.image_source
     if panorama.panorama_image is None:
+        if panorama.failure == "unavailable":
+            return jsonify({"error": PANO_UNAVAILABLE}), 503
         return jsonify({"error": PANO_FETCH_FAILED}), 502
     with timed("project"):
         width = panorama.panorama_image.shape[1]

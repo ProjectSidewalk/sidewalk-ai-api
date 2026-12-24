@@ -1,3 +1,5 @@
+import logging
+import math
 import os
 import time
 import requests
@@ -22,7 +24,9 @@ SESSION.mount("https://", requests.adapters.HTTPAdapter(pool_connections=1, pool
 TILE_TIMEOUT = (5, 10)
 SESSION.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+logger = logging.getLogger(__name__)
+
+from concurrent.futures import ThreadPoolExecutor
 import io
 from PIL import Image
 import cv2
@@ -75,157 +79,215 @@ def render_view_torch(equi_img, view, tilt=None):
     return persp[0].permute(1, 2, 0).round().clamp(0, 255).byte().cpu().numpy()
 
 
+# A frame that is not 2:1 is not a full panorama: the check training makes (sidewalk-validator-ai read_store_panorama).
+MAX_ASPECT_ERROR = 0.01
+
+# Google answers a tile past the panorama's edge, and every tile of a panorama it no longer has, with a 200 and an
+# all-black image. Anything else that isn't an image (a timeout, a 429, a 5xx) says nothing about the panorama.
+TILE_ATTEMPTS = 3
+TILE_RETRY_WAIT = 0.5
+# No new tile request starts this long after the first, so a slow Google can't reach gunicorn's 120 s worker timeout,
+# which would kill the worker and reload every model.
+DOWNLOAD_BUDGET = 45
+
+
+class TileUnavailable(Exception):
+    """Google gave no usable answer for a tile, so the panorama can't be told from a missing or a smaller one."""
+
+
+class TileRefused(TileUnavailable):
+    """Google answered 400 or 404: it doesn't know this panorama id. Not worth retrying."""
+
+
+def frame_problem(width, height, recorded_size=None):
+    """Why an image of this size can't be read as the whole panorama, or None if it can.
+
+    A normalized x, y only points at the labeled spot in an image that covers the whole sphere. Some files in the pano
+    store don't: a 13312x6656 file of a 16384x8192 panorama is its top-left 81%, and a 16384x8192 file of a
+    13312x6656 panorama has black filler on the right and bottom (issue #32). Street View panoramas come in halvings of
+    one full size, so an image of the right panorama is the recorded width times a power of two (a smaller or larger
+    copy is fine), and those two mix-ups, 13:16, never are.
+
+    Args:
+        width, height (int): the image's size.
+        recorded_size (tuple or None): the panorama's (width, height) as the website recorded it, if known.
+
+    Example::
+
+        frame_problem(13312, 6656, (16384, 8192))  # "13312x6656 is not the recorded 16384x8192 frame"
+        frame_problem(8192, 4096, (16384, 8192))   # None: a half-size copy of the whole panorama
+    """
+    if height <= 0 or abs(width / height - 2) >= MAX_ASPECT_ERROR:
+        return f"{width}x{height} is not 2:1"
+    if recorded_size is not None:
+        halvings = math.log2(recorded_size[0] / width)
+        if abs(halvings - round(halvings)) > 0.01:
+            return f"{width}x{height} is not the recorded {recorded_size[0]}x{recorded_size[1]} frame"
+    return None
+
+
+# How far apart the two edge columns of a panorama may be, in units of the usual step between neighboring columns.
+# On 2,183 store files of known size, every sound one was below 3.0 and every wrong-frame one above 5.8.
+MAX_SEAM_STEP = 4.0
+
+
+def seam_step(image):
+    """How open the seam of an equirectangular image is: the mean difference between its first and last columns, over
+    the median difference between neighboring columns, in the middle half of the rows. About 1 when the image covers
+    the full circle, since the two edge columns are then neighbors too.
+
+    This finds a wrong frame without knowing the panorama's real size: a cut-off panorama ends somewhere else than it
+    starts, and one padded with black ends in black.
+
+    Example: seam_step(whole_pano) -> 1.0; seam_step(whole_pano[:6656, :13312]) -> 17 or so.
+    """
+    height, width = image.shape[:2]
+    band = image[height // 4:3 * height // 4]
+    left = np.linspace(1, width - 3, 400).astype(int)
+    columns = band[:, np.concatenate([[0, width - 1], left, left + 1])]
+    gray = cv2.cvtColor(np.ascontiguousarray(columns), cv2.COLOR_BGR2GRAY).astype(np.float32)
+    edge = np.abs(gray[:, 0] - gray[:, 1]).mean()
+    usual = np.median(np.abs(gray[:, 2:402] - gray[:, 402:]).mean(axis=0))
+    return float(edge / max(usual, 0.25))  # the floor keeps a flat, featureless image from dividing by zero
+
+
+def store_file_problem(image, recorded_size=None):
+    """Why a decoded store file isn't the whole panorama, or None if it is: its size, then its seam."""
+    problem = frame_problem(image.shape[1], image.shape[0], recorded_size)
+    if problem is None:
+        step = seam_step(image)
+        if step > MAX_SEAM_STEP:
+            problem = f"its edges don't meet (seam step {step:.1f}), so it is cut off or padded"
+    return problem
+
+
 class Panorama:
-    def __init__(self, pano_id, cached_image_path=None):
+    """A panorama as an 8192x4096 BGR array, from the store or from Google.
+
+    After construction either ``panorama_image`` is set and covers the whole sphere, or it is None and ``failure``
+    says why: ``"missing"`` (Google has no such panorama, and the store had no file for it), or ``"unavailable"``
+    (it may well exist: Google didn't answer properly, or the only copy is a store file with the wrong frame).
+
+    Args:
+        pano_id (str): the Street View panorama id.
+        cached_image_path (str or None): where the pano store would keep it.
+        recorded_size (tuple or None): the panorama's (width, height) as the website recorded it, if known.
+    """
+    def __init__(self, pano_id, cached_image_path=None, recorded_size=None):
         self.pano_id = pano_id
         self.panorama_image = None
         self.image_source = None
-        self.zoom = None
+        self.failure = None
+        self.recorded_size = recorded_size
 
         start = time.perf_counter()
-        source = None
+        bad_cache = False
+        native = None
 
-        # Attempt to download a cached image. If none exists, download directly.
+        # Attempt to read a cached image. If there is none, or it isn't the whole panorama, download directly.
         if cached_image_path is not None and os.path.exists(cached_image_path):
             cached = cv2.imread(cached_image_path)
-            if cached is not None:
+            problem = "unreadable" if cached is None else store_file_problem(cached, recorded_size)
+            if problem is None:
+                native = cached.shape[1], cached.shape[0]
                 self.panorama_image = cv2.resize(cached, (8192, 4096), interpolation=cv2.INTER_LINEAR)
                 self.image_source = "cache"
-                source = f"cache ({cached_image_path})"
             else:
-                print(f"[Panorama] {pano_id} cache file unreadable at {cached_image_path}; falling back to Google")
+                bad_cache = True
+                logger.warning("Bad store file for panorama %s: %s (%s); trying Google", pano_id, problem,
+                               cached_image_path)
 
         if self.panorama_image is None:
-            self._fetch_panorama()
-            if self.panorama_image is not None:
-                self.image_source = "download"
-            if cached_image_path is not None and source is None:
-                source = f"Google (cache miss: {cached_image_path})"
-            else:
-                source = "Google (no cache configured)"
+            try:
+                image = self._fetch_panorama()
+                problem = None if image is None else frame_problem(image.shape[1], image.shape[0], recorded_size)
+                if image is None:
+                    self.failure = "unavailable" if bad_cache else "missing"
+                elif problem:
+                    logger.warning("Bad download for panorama %s: %s", pano_id, problem)
+                    self.failure = "unavailable"
+                else:
+                    native = image.shape[1], image.shape[0]
+                    self.panorama_image = cv2.resize(image, (8192, 4096), interpolation=cv2.INTER_LINEAR)
+                    self.image_source = "download"
+            except TileUnavailable as e:
+                logger.warning("Google gave no usable answer for panorama %s: %s", pano_id, e)
+                self.failure = "unavailable"
 
         elapsed = time.perf_counter() - start
-        status = "ok" if self.panorama_image is not None else "FAILED"
-        print(f"[Panorama] {pano_id} loaded from {source} in {elapsed:.3f}s [{status}]")
+        where = self.image_source or ("no usable copy: " + self.failure)
+        size = f" {native[0]}x{native[1]}" if native else ""
+        print(f"[Panorama] {pano_id} {where}{size} in {elapsed:.3f}s (store path {cached_image_path})")
 
-    def _is_black_tile(self, tile):
-        if tile is None:
-            return True
-        tile_array = np.array(tile)
-        return np.all(tile_array == 0)
-
-    def _fetch_tile(self, x, y, zoom=4):
-        if self.zoom != None:
-            zoom = self.zoom
-
+    def _fetch_tile(self, x, y, zoom):
+        """The (512, 512, 3) RGB tile, or None if it is all black (past the edge, or no such panorama). Raises
+        TileUnavailable if Google doesn't answer with an image, after TILE_ATTEMPTS tries or DOWNLOAD_BUDGET."""
         url = (
             f"https://streetviewpixels-pa.googleapis.com/v1/tile"
             f"?cb_client=maps_sv.tactile&panoid={self.pano_id}"
             f"&x={x}&y={y}&zoom={zoom}"
         )
-        try:
-            response = SESSION.get(url, headers=HEADERS, timeout=TILE_TIMEOUT)
-            if response.status_code == 200:
-                tile = Image.open(io.BytesIO(response.content))
-                if self.zoom != None or not self._is_black_tile(tile):
-                    self.zoom = zoom
-                    return x, y, tile
-        except Exception as e:
-            print(e)
-
-        if self.zoom == None:
-            # Try fallback with zoom=3
-            fallback_url = (
-                f"https://streetviewpixels-pa.googleapis.com/v1/tile"
-                f"?cb_client=maps_sv.tactile&panoid={self.pano_id}"
-                f"&x={x}&y={y}&zoom=3"
-            )
+        problem = None
+        for attempt in range(TILE_ATTEMPTS):
+            if attempt:
+                time.sleep(TILE_RETRY_WAIT * 2 ** (attempt - 1))
+            if time.monotonic() > self.deadline:
+                problem = f"out of time ({problem or 'not asked'})"
+                break
             try:
-                response = SESSION.get(fallback_url, headers=HEADERS, timeout=TILE_TIMEOUT)
+                response = SESSION.get(url, headers=HEADERS, timeout=TILE_TIMEOUT)
                 if response.status_code == 200:
-                    tile = Image.open(io.BytesIO(response.content))
-                    self.zoom = 3
-                    return x, y, tile
-            except Exception as e:
-                print(e)
+                    tile = np.asarray(Image.open(io.BytesIO(response.content)).convert("RGB"))
+                    return tile if tile.any() else None
+                problem = f"status {response.status_code}"
+                if response.status_code in (400, 404):
+                    raise TileRefused(problem)
+            except TileRefused:
+                raise
+            except Exception as e:  # a network error, or a body that isn't a whole image
+                problem = f"{type(e).__name__}: {e}"
+        raise TileUnavailable(f"tile x={x} y={y} zoom={zoom}: {problem}")
 
-        return x, y, None
-
-    def _find_panorama_dimensions(self):
-        tiles_cache = {}
+    def _tile_columns(self, zoom):
+        """How many columns of tiles the panorama has at ``zoom``, or None if it has none there. Walks right along a row
+        near the middle, where a panorama always has content, until a tile is black."""
         x, y = 5, 2
-
-        is_first = True
-
-        while True:
-            tile = self._fetch_tile(x, y)[2]
-            if tile is None:
-                return None  # Invalid panorama
-
-            if is_first:
-                is_first = False
-                if self._is_black_tile(tile):
-                    return None  # Invalid panorama
-
-            tiles_cache[(x, y)] = tile
-
-            if self._is_black_tile(tile):
-                y = y - 1
-
-                while True:
-                    tile = self._fetch_tile(x, y)[2]
-                    tiles_cache[(x, y)] = tile
-
-                    if self._is_black_tile(tile):
-                        return x - 1, y, tiles_cache
-
-                    x += 1
-
+        try:
+            if self._fetch_tile(x, y, zoom) is None:
+                return None
+        except TileRefused:
+            return None
+        while self._fetch_tile(x + 1, y, zoom) is not None:
             x += 1
-            y += 1
-
-    def _fetch_remaining_tiles(self, max_x, max_y, existing_tiles):
-        tiles_cache = existing_tiles.copy()
-
-        with ThreadPoolExecutor(max_workers=100) as executor:
-            futures = []
-            for x in range(max_x + 1):
-                for y in range(max_y + 1):
-                    if (x, y) not in tiles_cache:
-                        futures.append(executor.submit(self._fetch_tile, x, y))
-
-            for future in as_completed(futures):
-                x, y, tile = future.result()
-                if tile is not None:
-                    tiles_cache[(x, y)] = tile
-
-        return tiles_cache
-
-    def _assemble_panorama(self, tiles, max_x, max_y):
-        tile_size = list(tiles.values())[0].size[0]
-        panorama = Image.new('RGB', (tile_size * (max_x + 1), tile_size * (max_y + 1)))
-
-        for (x, y), tile in tiles.items():
-            panorama.paste(tile, (x * tile_size, y * tile_size))
-
-        return panorama
-
-    def _crop(self, image):
-        y_nonzero, x_nonzero, _ = np.nonzero(image)
-        # max + 1: the slice end is exclusive, so the last non-black row and column are kept.
-        return image[np.min(y_nonzero):np.max(y_nonzero) + 1, np.min(x_nonzero):np.max(x_nonzero) + 1]
+        return x + 1
 
     def _fetch_panorama(self):
-        dimension_result = self._find_panorama_dimensions()
-        if dimension_result is None:
-            self.panorama_image = None
-            return
+        """The whole panorama as a BGR array at zoom 4 (or 3, the largest some old ones have), or None if Google has
+        no such panorama. Raises TileUnavailable rather than return one with a tile missing."""
+        self.deadline = time.monotonic() + DOWNLOAD_BUDGET
+        for zoom in (4, 3):
+            columns = self._tile_columns(zoom)
+            if columns is not None:
+                break
+        else:
+            return None
 
-        max_x, max_y, initial_tiles = dimension_result
-        full_tiles = self._fetch_remaining_tiles(max_x, max_y, initial_tiles)
-        result = cv2.cvtColor(np.array(self._assemble_panorama(full_tiles, max_x, max_y)), cv2.COLOR_RGB2BGR)
-        self.panorama_image = cv2.resize(self._crop(result), (8192, 4096),
-               interpolation = cv2.INTER_LINEAR)
+        rows = (columns + 1) // 2  # the frame is 2:1 and the tiles square; the last row and column may be part filler
+        cells = [(x, y) for y in range(rows) for x in range(columns)]
+        with ThreadPoolExecutor(max_workers=100) as executor:
+            tiles = list(executor.map(lambda cell: self._fetch_tile(*cell, zoom), cells))
+        size = next(tile for tile in tiles if tile is not None).shape[0]
+        canvas = np.zeros((rows * size, columns * size, 3), dtype=np.uint8)
+        for (x, y), tile in zip(cells, tiles):
+            if tile is not None:
+                canvas[y * size:(y + 1) * size, x * size:(x + 1) * size] = tile
+
+        # Cut the black filler that pads the last column and row of tiles. The frame starts at the top left and is 2:1,
+        # so its width gives its height: black at the panorama's own bottom edge stays part of it.
+        filled = canvas.any(axis=2)
+        right, bottom = (int(np.flatnonzero(filled.any(axis=axis))[-1]) + 1 for axis in (0, 1))
+        width = min(max(right, 2 * bottom), canvas.shape[1])
+        return cv2.cvtColor(canvas[:width // 2, :width], cv2.COLOR_RGB2BGR)
 
     def get_equi(self):
         return self.panorama_image
