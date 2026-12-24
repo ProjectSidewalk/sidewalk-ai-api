@@ -4,6 +4,8 @@ import csv
 import importlib
 import json
 import os
+import shutil
+import struct
 import sys
 
 import pytest
@@ -88,23 +90,23 @@ def rows_for(revision, label_types=("curbramp", "crosswalk")):
     return [{"label_type": t, "validator_revision": revision} for t in label_types]
 
 
-def test_staleness_check(monkeypatch, capsys):
+def test_staleness_check(monkeypatch):
+    here = {"generated_on": {"machine": ps.platform.machine()}}
     pinned = {t: "a" * 40 for t in MAPS}
     for t in pinned:
         monkeypatch.setitem(model_map.MODEL_MAP["validator_models"][t], "revision", pinned[t])
-    assert ps.preflight(rows_for("a" * 40), None, False) == []
-    fatal = ps.preflight(rows_for("b" * 40), None, False)
+    assert ps.preflight(rows_for("a" * 40), here, False) == []
+    fatal = ps.preflight(rows_for("b" * 40), here, False)
     assert len(fatal) == 1 and "rows " + "b" * 40 in fatal[0] and "pinned " + "a" * 40 in fatal[0]   # not truncated
-    fatal = ps.preflight(rows_for(""), None, False)                  # blank revision is stale, not skipped
+    fatal = ps.preflight(rows_for(""), here, False)                  # blank revision is stale, not skipped
     assert len(fatal) == 1 and "(blank)" in fatal[0]
-    fatal = ps.preflight([{"label_type": "curbramp"}], None, False)  # no column at all
+    fatal = ps.preflight([{"label_type": "curbramp"}], here, False)  # no column at all
     assert any("no validator_revision column" in f for f in fatal)
-    fatal = ps.preflight(rows_for("a" * 40, ("curbramp", "signal")), None, False)
+    fatal = ps.preflight(rows_for("a" * 40, ("curbramp", "signal")), here, False)
     assert len(fatal) == 1 and "label_type(s) ['signal']" in fatal[0]
     monkeypatch.setitem(model_map.MODEL_MAP["validator_models"]["curbramp"], "revision", model_map.PLACEHOLDER_REVISION)
-    fatal = ps.preflight(rows_for("a" * 40, ("curbramp",)), None, False)
+    fatal = ps.preflight(rows_for("a" * 40, ("curbramp",)), here, False)
     assert len(fatal) == 1 and model_map.PLACEHOLDER_REVISION in fatal[0]
-    assert "no parity_expected.provenance.json" in capsys.readouterr().out
 
 
 def test_isa_preflight(monkeypatch, capsys):
@@ -120,22 +122,10 @@ def test_isa_preflight(monkeypatch, capsys):
     assert ps.preflight(rows, prov, False) == []
     monkeypatch.setattr(ps.platform, "machine", lambda: "AMD64")     # Windows spelling of x86_64
     assert ps.preflight(rows, {"generated_on": {"machine": "x86_64"}}, False) == []
-    assert ps.preflight(rows, {"generated_on": {"machine": ""}}, False) == []
-    assert "generated_on.machine is empty" in capsys.readouterr().out
-    assert ps.preflight(rows, {"file": "x"}, False) == []
-    assert "no generated_on block" in capsys.readouterr().out
-
-
-def test_edited_maps_stop_the_run(tmp_path):
-    """Rows made with other maps than this checkout holds are stale, even when the server follows the edited map."""
-    for t in MAPS:
-        (tmp_path / f"{t}.json").write_text(json.dumps(MAPS[t]))
-    sha = {t: ps.accuracy_map_sha256(tmp_path / f"{t}.json") for t in MAPS}
-    rows = committed_rows()
-    assert ps.preflight(rows, {"accuracy_mappings_sha256": sha}, False, str(tmp_path)) == []
-    (tmp_path / "obstacle.json").write_text("{}")
-    fatal = ps.preflight(rows, {"accuracy_mappings_sha256": sha}, False, str(tmp_path))
-    assert len(fatal) == 1 and "(obstacle)" in fatal[0]
+    for unknown in (None, {}, {"file": "x"}, {"generated_on": {}}, {"generated_on": {"machine": ""}}):
+        fatal = ps.preflight(rows, unknown, False)                   # nothing says which CPU made the rows
+        assert len(fatal) == 1 and "generated on an unknown CPU" in fatal[0], unknown
+        assert ps.preflight(rows, unknown, True) == []
 
 
 def committed_rows():
@@ -143,22 +133,30 @@ def committed_rows():
         return list(csv.DictReader(f))
 
 
+def confidence(row, p):
+    """The winning class's own float32 probability, which the API looks the map up at. For the expected p it is in the
+    CSV. For another p it is rebuilt from 1 - p: at most two float32 steps off, and exactly 1.0 where the model's is."""
+    if p == expected(row):
+        return float(row["expected_confidence"])
+    return p if p >= 0.5 else 1.0 if p <= 2**-24 else struct.unpack("f", struct.pack("f", 1 - p))[0]
+
+
 @pytest.fixture
 def smoke(monkeypatch, capsys):
     """smoke(p_of) runs main() on the committed rows against a stand-in server whose p(incorrect) is p_of(row), and
-    returns (exit code, FAIL lines). `change` edits each response."""
-    def run(p_of, change=lambda row, resp: resp):
+    returns (exit code, FAIL and FATAL lines). `change` edits each response; `argv` holds main()'s arguments."""
+    def run(p_of, change=lambda row, resp: resp, argv=()):
         def call(url, key, row, *_):
             p = p_of(row)
-            return 200, change(row, good_response(row["label_type"], max(p, 1 - p), "incorrect" if p >= 0.5 else "correct"))
+            return 200, change(row, good_response(row["label_type"], confidence(row, p), "incorrect" if p >= 0.5 else "correct"))
         monkeypatch.setattr(ps, "call", call)
         monkeypatch.setattr(ps, "load_api_key", lambda: "k")
         monkeypatch.setattr(ps.platform, "machine", lambda: "x86_64")
-        monkeypatch.setattr(sys, "argv", ["parity_smoke.py"])
+        monkeypatch.setattr(sys, "argv", ["parity_smoke.py", *map(str, argv)])
         code = ps.main()
         out = capsys.readouterr().out.splitlines()
-        assert out[-1] == ps.NOT_SEEN   # a pass must not read as more than it is
-        return code, [line for line in out if line.startswith("FAIL")]
+        assert code == 2 or out[-1] == ps.NOT_SEEN   # a pass must not read as more than it is
+        return code, [line for line in out if line.startswith(("FAIL", "FATAL"))]
     return run
 
 
@@ -204,12 +202,52 @@ def test_wrong_servers_fail(smoke):
     assert smoke(lambda row: p[(row["point_id"], "level", row["label_type"])])[0] == 1
 
 
+def test_maps_other_than_the_rows_stop_the_run(smoke, monkeypatch, tmp_path):
+    """Exit 2 when a map was edited and the rows were not regenerated, even if the server follows the edited map; also
+    when a map file or the whole folder is not there. --maps-dir '' skips the check."""
+    maps = tmp_path / "maps"
+    shutil.copytree(ps.DEFAULT_MAPS_DIR, maps)
+    assert smoke(expected, argv=["--maps-dir", maps]) == (0, [])
+    edited = {**MAPS["obstacle"], "incorrect": {"0.5": 0.1}}
+    (maps / "obstacle.json").write_text(json.dumps(edited))
+    monkeypatch.setitem(MAPS, "obstacle", edited)
+    code, (fatal,) = smoke(expected, argv=["--maps-dir", maps])
+    assert code == 2 and "(obstacle)" in fatal
+    assert smoke(expected, argv=["--maps-dir", ""]) == (0, [])
+    (maps / "obstacle.json").unlink()
+    code, (fatal,) = smoke(expected, argv=["--maps-dir", maps])
+    assert code == 2 and "(obstacle)" in fatal
+    assert smoke(expected, argv=["--maps-dir", tmp_path / "typo"])[0] == 2
+
+
+def test_a_sidecar_that_says_too_little_stops_the_run(smoke, tmp_path):
+    """The sidecar holds the maps' hashes and the CPU type: without it, or without one hash, those checks can't run."""
+    rows, sidecar = tmp_path / "rows.csv", tmp_path / "rows.provenance.json"
+    shutil.copy(ps.DEFAULT_EXPECTED, rows)
+    assert smoke(expected, argv=["--expected", rows])[0] == 2
+    prov = ps.provenance_for(ps.DEFAULT_EXPECTED)
+    sidecar.write_text(json.dumps(prov))
+    assert smoke(expected, argv=["--expected", rows]) == (0, [])
+    del prov["accuracy_mappings_sha256"]["obstacle"]
+    sidecar.write_text(json.dumps(prov))
+    code, (fatal,) = smoke(expected, argv=["--expected", rows])
+    assert code == 2 and "(obstacle)" in fatal
+
+
+def test_a_file_with_nothing_to_judge_fails(smoke, tmp_path):
+    rows = tmp_path / "rows.csv"
+    rows.write_text(open(ps.DEFAULT_EXPECTED).read().replace(",True,", ",False,"))
+    (tmp_path / "rows.provenance.json").write_text(json.dumps(ps.provenance_for(ps.DEFAULT_EXPECTED)))
+    assert smoke(expected, argv=["--expected", rows]) == (1, [])
+
+
 def test_committed_rows_are_for_the_served_models_and_maps():
     """The parity file can't lag a model change again (issue #23): the committed rows and their sidecar are for exactly
     the revisions model_map.py pins and the maps in accuracy_mappings/, from a machine like the server, and every row is
     judged or not by build_expected.judged. When this fails after a model or map change, run regression/build_expected.py."""
     rows, prov = committed_rows(), ps.provenance_for(ps.DEFAULT_EXPECTED)
-    assert ps.preflight(rows, {**prov, "generated_on": {}}, False, ps.DEFAULT_MAPS_DIR) == []
+    assert ps.preflight(rows, prov, True, ps.DEFAULT_MAPS_DIR) == []   # True: this machine needn't be an x86_64 one
+    assert prov["validator_revisions"] == {t: m["revision"] for t, m in model_map.MODEL_MAP["validator_models"].items()}
     assert (prov["generated_on"]["machine"], prov["generated_on"]["device"]) == ("x86_64", "cuda")
     assert prov["judged_if"] == {"max_spread": be.MAX_SPREAD, "min_crop_margin": be.MIN_CROP_MARGIN} == JUDGED_IF
     assert prov["generated_on"]["panorama_sha256"] == PANO_SHA256
@@ -221,38 +259,128 @@ def test_committed_rows_are_for_the_served_models_and_maps():
     for r in rows:
         verdict, p = r["expected_validation_result"], expected(r)
         assert verdict == ("incorrect" if p >= 0.5 else "correct")
+        assert abs(float(r["expected_confidence"]) - max(p, 1 - p)) <= 2**-23   # two float32 steps
+        assert float(r["expected_accuracy"]) == ps.lookup_accuracy(MAPS[r["label_type"]][verdict], float(r["expected_confidence"]))
         harmless = [float(q) for q in r["harmless_p_incorrect"].split()]
         assert len(harmless) == len(prov["runs"])   # the other runs, and the second WebP round trip
-        assert r["in_smoke_set"] == str(be.judged(p, harmless, float(r["expected_crop_half_px"])))
+        assert r["in_smoke_set"] == str(be.judged(p, harmless, float(r["crop_half_unrounded"])))
 
 
-def fake_run(device="cuda", **changes):
-    """A train-worker index.json with one point in two poses."""
-    scores = {"probs_webp": [0.7, 0.3], "probs_webp2": [0.7, 0.3], "probs_raw": [0.6, 0.4]}
-    cases = {f"A__{pose}": {"point_id": "A", "pose": pose, "x_norm": 0.1, "y_norm": 0.6, "camera_pitch": None,
-                            "camera_roll": roll, "depth_centre": 6100 / 200.5, "crop_half_px": 200}
-             for pose, roll in (("level", None), ("roll1_only", 1.0))}
-    return {"device": device, "pano_sha256": "p", "depth_checkpoint_sha256": "d", "versions": {"torch": "2+cu126"},
-            "cases": cases, "models": {"curbramp": {"revision": "r", "cases": {k: scores for k in cases}}}, **changes}
+def fake_run(device="cuda", p=0.3, webp2=0.3, depth=6100 / 200.5, **changes):
+    """A train-worker index.json with one point, for the revisions model_map.py pins."""
+    cases = {f"A__{pose}": {"point_id": "A", "pose": pose, "x_norm": 0.1, "y_norm": 0.6, "camera_pitch": pitch,
+                            "camera_roll": roll, "depth_centre": depth, "crop_half_px": int(6100 / depth)}
+             for pose, (pitch, roll) in be.POSES.items()}
+    scores = {"probs_webp": [1 - p, p], "probs_webp2": [1 - webp2, webp2], "probs_raw": [0.6, 0.4]}
+    return {"device": device, "pano_sha256": "p", "depth_checkpoint_sha256": "d",
+            "versions": {"machine": "Linux x86_64", "torch": "2+cu126"}, "cases": cases,
+            "models": {t: {"revision": m["revision"], "cases": {k: scores for k in cases}}
+                       for t, m in model_map.MODEL_MAP["validator_models"].items()}, **changes}
 
 
-def test_builder_rows():
-    """p comes from the WebP crop, roll1_only is left out, and the accuracy is looked up at the winning class's own
-    probability: here 1 - p is below the map's last step and p(correct) is on it (as float32 rounding does)."""
+def without_a_case(run):
+    del run["cases"]["A__level"]
+    return run
+
+
+def other_pitch(run):
+    run["cases"]["A__pitch3"]["camera_pitch"] = 4.0
+    return run
+
+
+def without_a_score(run):
+    run["models"]["curbramp"]["cases"] = {}
+    return run
+
+
+def build(monkeypatch, tmp_path, runs, points="A,0.1,0.6"):
+    """Runs the builder on `runs`, a list of (option, NAME=FOLDER, index.json or None), writing into tmp_path.
+    Returns (the rows, the sidecar)."""
+    monkeypatch.setattr(ps, "DEFAULT_EXPECTED", str(tmp_path / "rows.csv"))
+    monkeypatch.setattr(be, "POINTS", str(tmp_path / "points.csv"))
+    (tmp_path / "points.csv").write_text(f"point_id,x_norm,y_norm\n{points}\n")
+    argv = ["build_expected.py", "--validator-ai-head", "abc"]
+    for option, spec, run in runs:
+        name, _, folder = spec.partition("=")
+        if run:
+            (tmp_path / folder).mkdir()
+            (tmp_path / folder / "index.json").write_text(json.dumps(run))
+        argv += [option, f"{name}={tmp_path / folder}" if folder else spec]
+    monkeypatch.setattr(sys, "argv", argv)
+    be.main()
+    with open(ps.DEFAULT_EXPECTED, newline="") as f:
+        return list(csv.DictReader(f)), ps.provenance_for(ps.DEFAULT_EXPECTED)
+
+
+def test_builder_writes_the_first_runs_rows(monkeypatch, tmp_path):
+    """p comes from the first run's WebP crop, roll1_only is left out, and the other runs are listed in order. A CPU
+    build of torch and another CUDA build are the same version."""
+    rows, prov = build(monkeypatch, tmp_path, [
+        ("--gpu", "A40=a", fake_run(p=0.3, webp2=0.3005)), ("--gpu", "P100=b", fake_run(p=0.301)),
+        ("--cpu", "Xeon=c", fake_run("cpu", p=0.299, versions={"torch": "2+cpu", "machine": "Linux x86_64"}))])
+    assert [r["pose"] for r in rows[::len(MAPS)]] == ["level", "pitch3", "pitch-5_roll1"]
+    for r in rows:
+        assert r["harmless_p_incorrect"] == "0.301 0.299 0.3005"      # the other runs in order, then the second round trip
+        assert (r["expected_p_incorrect"], r["expected_confidence"], r["no_webp_p_incorrect"]) == ("0.3", "0.7", "0.4")
+        assert (r["in_smoke_set"], r["crop_half_unrounded"]) == ("True", "200.500")
+    assert [(r["name"], r["device"]) for r in prov["runs"]] == [("A40", "cuda"), ("P100", "cuda"), ("Xeon", "cpu")]
+    assert (prov["generated_on"]["gpu"], prov["generated_on"]["device"]) == ("A40", "cuda")
+    assert ps.preflight(rows, prov, True, ps.DEFAULT_MAPS_DIR) == []
+
+
+@pytest.mark.parametrize("first, gpu, cpu, judged", [
+    ({}, {}, {}, "True"),
+    ({"webp2": 0.303}, {}, {}, "False"),              # a second WebP round trip moves p by more than 0.002
+    ({}, {"p": 0.303}, {}, "False"),                  # another GPU does
+    ({}, {}, {"p": 0.297}, "False"),                  # the CPU does
+    ({"depth": 6100 / 200.95}, {}, {}, "False"),      # the crop is about to be one pixel larger
+    ({"depth": 6100 / 200.05}, {}, {}, "False"),      # or smaller
+    ({"depth": 6100 / 200.1}, {}, {}, "True"),        # exactly at the margin
+])
+def test_which_rows_the_builder_judges(monkeypatch, tmp_path, first, gpu, cpu, judged):
+    rows, _ = build(monkeypatch, tmp_path, [("--gpu", "A=a", fake_run(**first)), ("--gpu", "B=b", fake_run(**gpu)),
+                                            ("--cpu", "C=c", fake_run("cpu", **cpu))])
+    assert {r["in_smoke_set"] for r in rows} == {judged}
+
+
+def test_builder_looks_the_map_up_at_the_winning_classs_own_probability():
+    """Near 1, 1 - p can be below the map's last step while p(correct) is on it, as float32 rounding does."""
     run, table = fake_run(), {"curbramp": {"correct": {"0.5": 0.1, "1.0": 0.9}}}
     run["models"]["curbramp"]["cases"]["A__level"] = {"probs_webp": [1.0, 2e-8], "probs_webp2": [1.0, 2e-8], "probs_raw": [0.9, 0.1]}
-    (row,) = be.expected_rows([run, run], table, {"curbramp": "r"})
-    assert (row["pose"], row["expected_p_incorrect"], row["expected_accuracy"], row["in_smoke_set"]) == ("level", "2e-08", 0.9, True)
-    assert row["no_webp_p_incorrect"] == "0.1"
+    row = be.expected_rows([run, run], table, {"curbramp": "r"})[0]
+    assert (row["expected_p_incorrect"], row["expected_confidence"], row["expected_accuracy"]) == ("2e-08", "1.0", 0.9)
 
 
-@pytest.mark.parametrize("bad", [fake_run("cuda"), fake_run("cpu", pano_sha256="other"), fake_run(None),
-                                 fake_run("cpu", versions={"torch": "3+cpu"}), fake_run("cpu", depth_checkpoint_sha256="e"),
-                                 fake_run("cpu", models={"curbramp": {"revision": "old"}})])
-def test_builder_refuses_runs_that_do_not_belong_together(bad):
-    good, points = fake_run(), {"A": (0.1, 0.6)}
-    be.check_runs({"g": ("cuda", good), "c": ("cpu", fake_run("cpu", versions={"torch": "2+cpu"}))}, {"curbramp": "r"}, points)
-    with pytest.raises(SystemExit):
-        be.check_runs({"g": ("cuda", good), "c": ("cpu", bad)}, {"curbramp": "r"}, points)
-    with pytest.raises(SystemExit):
-        be.check_runs({"g": ("cuda", good)}, {"curbramp": "r"}, {"A": (0.2, 0.6)})
+OLD_MODELS = {t: {**m, "revision": "old"} for t, m in fake_run()["models"].items()}
+
+
+@pytest.mark.parametrize("runs, why", [
+    ([("--gpu", "A=a", fake_run()), ("--cpu", "C=c", fake_run("cpu"))], "two GPU models"),
+    ([("--gpu", "A=a", fake_run()), ("--gpu", "A=b", fake_run()), ("--cpu", "C=c", fake_run("cpu"))], "own name and folder"),
+    ([("--gpu", "A=a", fake_run()), ("--gpu", "B=a", None), ("--cpu", "C=c", fake_run("cpu"))], "own name and folder"),
+    ([("--gpu", "A=a", fake_run()), ("--gpu", "B=b", fake_run()), ("--cpu", "A=c", fake_run("cpu"))], "own name and folder"),
+    ([("--gpu", "a", None), ("--gpu", "B=b", fake_run()), ("--cpu", "C=c", fake_run("cpu"))], "is not NAME=FOLDER"),
+    ([("--gpu", "=a", fake_run()), ("--gpu", "B=b", fake_run()), ("--cpu", "C=c", fake_run("cpu"))], "is not NAME=FOLDER"),
+    *[([("--gpu", "A=a", fake_run()), ("--gpu", "B=b", fake_run()), ("--cpu", "C=c", bad)], why) for bad, why in [
+        (fake_run("cuda"), "ran on cuda"), (fake_run(None), "ran on None"),
+        (fake_run("cpu", models=OLD_MODELS), "used revisions"),
+        (fake_run("cpu", pano_sha256="other"), "differs from the first run in pano_sha256"),
+        (fake_run("cpu", depth_checkpoint_sha256="e"), "differs from the first run in depth_checkpoint_sha256"),
+        (fake_run("cpu", versions={"machine": "Linux x86_64", "torch": "3+cpu"}), "differs from the first run in versions"),
+        (fake_run("cpu", versions={"machine": "Darwin arm64", "torch": "2"}), "differs from the first run in versions"),
+        (without_a_case(fake_run("cpu")), "did not run"), (other_pitch(fake_run("cpu")), "did not run"),
+        (without_a_score(fake_run("cpu")), "did not score")]],
+])
+def test_builder_refuses_runs_that_do_not_belong_together(monkeypatch, tmp_path, capsys, runs, why):
+    """And leaves the files that are there alone."""
+    (tmp_path / "rows.csv").write_text("old")
+    with pytest.raises(SystemExit) as e:
+        build(monkeypatch, tmp_path, runs)
+    assert why in f"{e.value} {capsys.readouterr().err}"
+    assert (tmp_path / "rows.csv").read_text() == "old" and not (tmp_path / "rows.provenance.json").exists()
+
+
+def test_builder_refuses_runs_of_other_points(monkeypatch, tmp_path):
+    runs = [("--gpu", "A=a", fake_run()), ("--gpu", "B=b", fake_run()), ("--cpu", "C=c", fake_run("cpu"))]
+    with pytest.raises(SystemExit, match="did not run"):
+        build(monkeypatch, tmp_path, runs, points="A,0.2,0.6")

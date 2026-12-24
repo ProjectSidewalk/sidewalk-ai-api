@@ -33,21 +33,20 @@ that renders the crops.
 The expected values are for the validator revisions and maps the CSV was generated with: parity_expected.provenance.json
 beside it says which revisions, which maps, and on what machine and package versions. After a model-map change,
 regenerate both with regression/build_expected.py (its docstring has the steps); the unit tests fail until then.
-p(incorrect) is `validation_score`
-when `validation_result` is `incorrect`, else 1 - `validation_score`.
+p(incorrect) is `validation_score` when `validation_result` is `incorrect`, else 1 - `validation_score`.
 
-Before any request, three preflight checks can stop the run (exit 2): the rows must have been made with the maps in
-this checkout's accuracy_mappings/, the CSV's validator_revision column must equal
-the revision model_map.py pins for every label type (a stale CSV fails with one line instead of hundreds), and the
-sidecar parity_expected.provenance.json must say the rows were generated on this machine's CPU ISA, because opencv's
-INTER_CUBIC resize is not bit-identical between arm64 and x86_64 (one level on 2.5-4.2% of crop values, up to 0.05 in
-p). `--allow-other-arch` downgrades that to a warning.
+Before any request, three preflight checks can stop the run (exit 2). The CSV's validator_revision column must equal
+the revision model_map.py pins for every label type (a stale CSV fails with one line instead of hundreds). The sidecar
+parity_expected.provenance.json must hold the hash of this checkout's accuracy_mappings/<type>.json for every label type
+in the rows. And it must say the rows were generated on this machine's CPU ISA, because opencv's INTER_CUBIC resize is
+not bit-identical between arm64 and x86_64 (one level on 2.5-4.2% of crop values, up to 0.05 in p);
+`--allow-other-arch` downgrades that one to a warning. A missing sidecar stops the run too.
 
 What the judged rows can see. Tried on the real server (API 1.2.2, 2026-12-24): a correct one passes on all seven GPU
 models tried (largest difference 0.003; 2080 Ti, RTX 6000, A40, A100, L40, L40S, H200). These all fail: a crop one pixel
 too large or too small, a crop 5% too large, red and blue swapped in the crop or for the depth model, the pose ignored,
-another resize filter for the panorama or the crop, WebP quality 80. So do another type's validator, one that always
-gives the same answer, and any other revision or map.
+another resize filter for the panorama, WebP quality 80. So do another type's validator, one that always gives the same
+answer, and any other revision or map. Another resize filter for the crop fails too, but on one row only (by 0.036).
 
 What they cannot see: a passing run says nothing about these.
 - The WebP round trip being skipped: one row notices, by 0.0124 against the limit of 0.01, so don't count on it. The
@@ -128,28 +127,26 @@ def preflight(rows, prov, allow_other_arch, maps_dir=None):
         detail = "; ".join(f"{t}: rows {', '.join(revs)} vs pinned {pinned}" for t, (revs, pinned) in stale.items())
         fatal.append(f"parity_expected.csv is for other validator revisions than model_map.py pins ({detail}): "
                      f"regenerate it for the pinned revisions (see the docstring) before trusting this test")
+    prov = prov or {}
     if maps_dir:
-        edited = [t for t, sha in ((prov or {}).get("accuracy_mappings_sha256") or {}).items()
-                  if accuracy_map_sha256(os.path.join(maps_dir, f"{t}.json")) != sha]
+        hashes, edited = prov.get("accuracy_mappings_sha256") or {}, []
+        for t in sorted(set(expected_revs) - set(unknown)):   # by the rows' types: a hash the sidecar lacks is a mismatch
+            path = os.path.join(maps_dir, f"{t}.json")
+            if not os.path.isfile(path) or accuracy_map_sha256(path) != hashes.get(t):
+                edited.append(t)
         if edited:
-            fatal.append(f"the expected rows were made with other accuracy maps than {maps_dir} holds ({', '.join(edited)}): "
-                         f"regenerate them (see the docstring)")
-    if not prov:
-        print("WARNING: no parity_expected.provenance.json next to the expected rows; the generating ISA is unknown")
-        return fatal
-    gen = prov.get("generated_on")
-    if not isinstance(gen, dict) or not gen:
-        print("WARNING: the provenance sidecar has no generated_on block; the generating ISA is unknown")
-        return fatal
+            fatal.append(f"nothing shows that the expected rows were made with the accuracy maps in {maps_dir} "
+                         f"({', '.join(edited)}): a map was edited or is missing, or parity_expected.provenance.json is "
+                         f"missing or lacks its hash. Restore it, or regenerate the rows (see the docstring)")
+    gen = prov.get("generated_on") or {}
     versions = gen.get("versions") or {}
-    print("expected values generated on: " + ", ".join(
-        f"{k}={v}" for k, v in {**gen, **{n: versions.get(n) for n in ("cv2", "PIL")}}.items()
-        if v and k in ("date", "platform", "cpu", "device", "gpu", "cv2", "PIL")))
-    gen_arch = normalized_arch(gen.get("machine", ""))
+    if gen:
+        print("expected values generated on: " + ", ".join(
+            f"{k}={v}" for k, v in {**gen, **{n: versions.get(n) for n in ("cv2", "PIL")}}.items()
+            if v and k in ("date", "platform", "cpu", "device", "gpu", "cv2", "PIL")))
+    gen_arch = normalized_arch(gen.get("machine", "")) or "an unknown CPU"
     here = normalized_arch()
-    if not gen_arch:
-        print("WARNING: generated_on.machine is empty; cannot tell whether the rows match this machine's ISA")
-    elif gen_arch != here:
+    if gen_arch != here:
         msg = (f"expected values were generated on {gen_arch}; this machine is {here}. opencv's INTER_CUBIC resize "
                f"differs across CPU ISAs (up to 0.05 in p), so "
                f"these rows cannot judge an {here} server: regenerate them on the server's ISA "
@@ -275,18 +272,17 @@ def main():
 
     with open(args.expected, newline="") as f:
         rows = list(csv.DictReader(f))
-    maps_dir = args.maps_dir if args.maps_dir and os.path.isdir(args.maps_dir) else None
-    fatal = preflight(rows, provenance_for(args.expected), args.allow_other_arch, maps_dir)
+    fatal = preflight(rows, provenance_for(args.expected), args.allow_other_arch, args.maps_dir)
     if fatal:
         for msg in fatal:
             print("FATAL: " + msg)
         return 2
     maps = None
-    if maps_dir:
-        maps = {t: json.load(open(os.path.join(maps_dir, f"{t}.json")))
-                for t in ("crosswalk", "curbramp", "nocurbramp", "obstacle", "surfaceproblem")}
-    elif args.maps_dir:
-        print(f"WARNING: {args.maps_dir} not found; the served map is not checked against this checkout")
+    if args.maps_dir:
+        maps = {t: json.load(open(os.path.join(args.maps_dir, f"{t}.json")))
+                for t in {r["label_type"] for r in rows}}
+    else:
+        print("WARNING: no --maps-dir; the served map is not checked against this checkout")
 
     results, failures, errors, first_source = [], 0, 0, None
     for row in rows:
