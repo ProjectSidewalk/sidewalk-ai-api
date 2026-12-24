@@ -191,6 +191,13 @@ def check_response(resp, label_type, maps=None):
     score = need("validation_score", (int, float), lambda v: 0.0 <= v <= 1.0)
     map_score = need("validation_map_score", (int, float), lambda v: 0.0 <= v <= 1.0)
     accuracy = need("validation_estimated_accuracy", (int, float), lambda v: 0.0 <= v <= 1.0)
+    # validation_map_score is the float32 softmax and validation_score the float64 one, so they are at most two float32
+    # steps apart, and the float32 one is exactly 1.0 from a logit margin of ln(2**24) up. The second test catches a
+    # server that rounds the float64 score instead, which reads the row below 1.0 for some of those labels.
+    if all(v is not None and 0.0 <= v <= 1.0 for v in (score, map_score)):
+        if abs(score - map_score) > 2**-23 or (map_score == 1.0) != (1 - score <= 2**-24):
+            problems.append(f"validation_map_score {map_score!r} is not the float32 softmax behind "
+                            f"validation_score {score!r}")
     need("validator_model_id", str, lambda v: v == f"sidewalk-validator-ai-{label_type}")
     need("validator_training_date", str, is_date, "not MM-dd-yyyy")
     need("validator_revision", str, lambda v: bool(REVISION.fullmatch(v)), "not a 40-hex HuggingFace commit")
@@ -201,15 +208,8 @@ def check_response(resp, label_type, maps=None):
         need("tagger_model_id", str)
         need("tagger_training_date", str, is_date, "not MM-dd-yyyy")
         need("tagger_revision", str, lambda v: bool(REVISION.fullmatch(v)), "not a 40-hex HuggingFace commit")
-    # validation_map_score is the float32 softmax and validation_score the float64 one, so they are at most two float32
-    # steps apart, and the float32 one is exactly 1.0 from a logit margin of ln(2**24) up. The second test catches a
-    # server that rounds the float64 score instead, which reads the row below 1.0 for some of those labels.
-    if all(v is not None and 0.0 <= v <= 1.0 for v in (score, map_score)):
-        if abs(score - map_score) > 2**-23 or (map_score == 1.0) != (1 - score <= 2**-24):
-            problems.append(f"validation_map_score {map_score!r} is not the float32 softmax behind "
-                            f"validation_score {score!r}")
-    if maps and result in ("correct", "incorrect") and map_score is not None and accuracy is not None:
-        want = lookup_accuracy(maps[label_type][result], map_score)
+    if maps and result in ("correct", "incorrect") and score is not None and accuracy is not None:
+        want = lookup_accuracy(maps[label_type][result], map_score) if map_score is not None else accuracy
         if accuracy != want:
             problems.append(f"validation_estimated_accuracy {accuracy} but this checkout's map gives {want} at "
                             f"validation_map_score {map_score!r}: the instance serves a different "
