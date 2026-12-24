@@ -220,7 +220,8 @@ def test_no_usable_panorama_is_an_error_and_never_a_vote(app_with, monkeypatch, 
 
 @pytest.mark.parametrize("fields, expected", [
     ({"pano_width": 16384, "pano_height": 8192}, (16384, 8192)), ({}, None), ({"pano_width": 16384}, None),
-    ({"pano_width": "", "pano_height": "nan"}, None)])
+    ({"pano_width": "", "pano_height": "nan"}, None),
+    ({"pano_width": 8192, "pano_height": 16384}, None), ({"pano_width": 1.5, "pano_height": 1}, None)])  # not 2:1
 def test_the_recorded_size_reaches_the_panorama(app_with, monkeypatch, fields, expected):
     client, _, _ = app_with
     fake, sizes = main.Panorama, []

@@ -34,11 +34,21 @@ PADDED = np.zeros_like(FULL)           # and for some 13312 px ones
 PADDED[:1664, :3328] = whole_pano(3328)
 
 
+def with_seam_step(whole):
+    """A whole panorama whose exposure drifts around the circle, so that its edges don't match although nothing is
+    missing."""
+    return np.clip(whole * np.linspace(0.75, 1.25, whole.shape[1])[None, :, None], 20, 255).astype(np.uint8)
+
+
 class Google:
-    """Stands in for the shared session: serves ``pano`` as zoom-4 tiles, black past its edge as Google does.
-    ``answers`` maps (x, y) to a list of statuses or exceptions given before the real tile."""
+    """Stands in for the shared session: serves ``pano`` as zoom-4 tiles as Google does: black past its edge, but with
+    the panorama's first columns repeated in what is left of its last column of tiles, and a near-black row under its
+    bottom edge (JPEG bleed). ``answers`` maps (x, y) to a list of statuses or exceptions given before the real tile."""
     def __init__(self, pano=None, answers=None, zoom=4):
         self.pano, self.answers, self.zoom, self.calls = pano, answers or {}, zoom, 0
+        if pano is not None:
+            self.pano = np.concatenate([pano, pano[:, :-pano.shape[1] % TILE]], axis=1)
+            self.pano = np.concatenate([self.pano, np.full_like(self.pano[:1], 3)])
 
     def get(self, url, **kwargs):
         self.calls += 1
@@ -95,7 +105,7 @@ def store(tmp_path):
     (16384, 8192, (13312, 6656), False), (16384, 8192, (3328, 1664), False),  # padded with black
     (8192, 4096, (13312, 6656), False),
     (4096, 2048, (13312, 6656), True),                                       # a resized copy: its seam decides
-    (13312, 8192, None, False), (16384, 6656, (16384, 8192), False), (100, 0, None, False),
+    (13312, 8192, None, False), (16384, 6656, (16384, 8192), False), (100, 0, None, False), (2, 1, None, False),
 ])
 def test_frame_problem(width, height, recorded, ok):
     assert (frame_problem(width, height, recorded) is None) is ok
@@ -106,6 +116,17 @@ def test_seam_step_tells_whole_panoramas_from_wrong_frames():
     assert seam_step(CUT_OFF) > pano_module.MAX_SEAM_STEP
     assert seam_step(PADDED) > pano_module.MAX_SEAM_STEP
     assert np.isfinite(seam_step(np.full((4096, 8192, 3), 80, dtype=np.uint8)))
+
+
+def test_a_blank_middle_is_a_problem():
+    """Filler in the middle rows: both edges are filler too, so the seam alone would look closed."""
+    grey_below = FULL.copy()
+    grey_below[1200:] = 128                          # a cut-short JPEG, decoded and saved again
+    small_in_large = np.zeros_like(FULL)
+    small_in_large[:416, :832] = whole_pano(832)     # a 3328 px panorama in a 13312 px canvas or larger
+    for bad in (grey_below, small_in_large, np.zeros_like(FULL), np.full_like(FULL, 80)):
+        assert "blank" in pano_module.image_problem(bad)
+    assert pano_module.image_problem(FULL) is None
 
 
 # --- the store ------------------------------------------------------------------------------------------------------
@@ -136,6 +157,61 @@ def test_a_wrong_frame_store_file_is_never_used(google, store, caplog, bad, reco
     assert np.array_equal(pano.panorama_image, cv2.resize(whole[..., ::-1], (8192, 4096), interpolation=cv2.INTER_LINEAR))
 
 
+@pytest.fixture
+def full_width(monkeypatch):
+    """Makes the 4096 px test panoramas as wide as the store's widest."""
+    monkeypatch.setattr(pano_module, "MAX_STORE_WIDTH", 4096)
+
+
+def test_a_full_width_store_file_with_a_step_at_its_seam_is_used(google, store, full_width):
+    """A file of Google's largest size with picture at both its edges has the right frame, so its label isn't given up
+    when Google no longer has the panorama. 3 of 15,552 store files are like that, with a black tile at an edge."""
+    missing_tile = FULL.copy()
+    missing_tile[1024:1280, -256:] = 0
+    for image in (with_seam_step(FULL), missing_tile):
+        assert seam_step(image) > pano_module.MAX_SEAM_STEP
+        assert Panorama("p", store(image)).image_source == "cache"
+    assert Panorama("p", store(PADDED)).failure == "missing"   # black at its right edge
+
+
+def test_a_narrower_store_file_with_a_step_at_its_seam_is_not_used(google, store):
+    """It can't be told from a cut-off one."""
+    assert Panorama("p", store(with_seam_step(FULL))).failure == "missing"
+
+
+@pytest.mark.parametrize("share", [0.15, 0.3, 0.6, 0.9, 0.999])
+def test_a_store_file_cut_short_is_never_used(google, tmp_path, share):
+    """An interrupted copy decodes, with grey below. It can be copied again, so the label is tried again."""
+    path = tmp_path / "pano.jpg"
+    body = cv2.imencode(".jpg", FULL)[1].tobytes()
+    path.write_bytes(body[:int(len(body) * share)])
+    assert Panorama("p", str(path)).failure == "unavailable"
+    google(whole_pano(8192))
+    assert Panorama("p", str(path)).image_source == "download"
+
+
+def test_a_tiny_store_file_is_not_used(google, store):
+    assert Panorama("p", store(np.full((1, 2, 3), 90, dtype=np.uint8))).failure == "missing"
+
+
+def test_the_recorded_size_is_checked_on_the_store_file(google, store, monkeypatch):
+    """A 13312 px file whose edges happen to meet, of a panorama recorded at 16384 px."""
+    monkeypatch.setattr(pano_module, "MIN_NATIVE_WIDTH", 3000)
+    path = store(whole_pano(3328))
+    assert Panorama("p", path, (4096, 2048)).failure == "missing"
+    assert Panorama("p", path, (3328, 1664)).image_source == "cache"
+
+
+@pytest.mark.parametrize("error", [OSError(5, "Input/output error"), OSError(116, "Stale file handle")])
+def test_a_store_error_is_not_a_missing_file(google, monkeypatch, error):
+    def stat(path, *args, **kwargs):
+        raise error
+    monkeypatch.setattr(pano_module.os, "stat", stat)
+    pano = Panorama("p", "/store/city/ab/abc.jpg")
+    monkeypatch.undo()
+    assert pano.failure == "unavailable"
+
+
 def test_a_store_that_dropped_off_is_not_a_missing_panorama(google, tmp_path):
     """An unmounted store is an empty folder. A panorama only it holds must be tried again, not given up."""
     path = tmp_path / "chicago-il" / "ab" / "abc.jpg"
@@ -154,8 +230,9 @@ def test_an_unreadable_store_file_is_retryable(google, tmp_path):
 
 def test_no_such_panorama_is_missing(google):
     assert Panorama("p").failure == "missing"
-    google(answers={(5, 2): [400, 400]})
-    assert Panorama("p").failure == "missing"
+    for status in (400, 404):
+        stub = google(answers={(5, 2): [status] * 10})
+        assert Panorama("p").failure == "missing" and stub.calls == 2  # one try at each zoom
 
 
 @pytest.mark.parametrize("width", [8192, 6656, 3648])  # the last ends inside a tile, both ways
@@ -167,17 +244,64 @@ def test_a_download_is_the_exact_frame(google, width):
     assert np.array_equal(image._fetch_panorama(), whole[..., ::-1])
 
 
-def test_a_black_floor_stays_part_of_the_panorama(google):
+@pytest.mark.parametrize("floor", [3500, 3900])
+def test_a_black_floor_stays_part_of_the_panorama(google, floor):
     """Some panoramas are black at the bottom; cropping that away would stretch the rest."""
     whole = whole_pano(8192)
-    whole[3500:] = 0
+    whole[floor:] = 0
     google(whole)
-    assert np.array_equal(Panorama("p").panorama_image[:3500], whole[:3500, :, ::-1])
+    assert np.array_equal(Panorama("p").panorama_image[:floor], whole[:floor, :, ::-1])
 
 
-def test_an_old_panorama_is_taken_at_zoom_3(google):
-    google(whole_pano(3328), zoom=3)
-    assert Panorama("p", recorded_size=(3328, 1664)).image_source == "download"
+def test_an_old_panorama_is_the_exact_frame_at_zoom_3(google):
+    """Google fills the rest of its last tiles with the panorama's first 256 columns, which are not part of it."""
+    whole = whole_pano(3328)
+    google(whole, zoom=3)
+    pano = Panorama("p", recorded_size=(3328, 1664))
+    assert pano.image_source == "download"
+    assert np.array_equal(pano.panorama_image, cv2.resize(whole[..., ::-1], (8192, 4096), interpolation=cv2.INTER_LINEAR))
+
+
+@pytest.mark.parametrize("cell", [(0, 3), (15, 3)])
+def test_a_black_hole_at_the_edge_of_a_download_is_seen(google, cell):
+    """Unlike a store file, a download can be tried again."""
+    whole = whole_pano(8192)
+    whole[cell[1] * TILE:(cell[1] + 1) * TILE, cell[0] * TILE:(cell[0] + 1) * TILE] = 0
+    google(whole)
+    assert Panorama("p").failure == "unavailable"
+
+
+def test_unusable_tiles_are_a_retryable_failure(google):
+    """Never an exception out of Panorama, which would be a 500."""
+    stub = google(whole_pano(8192))
+    real = stub.get
+
+    def black_after_the_walk(url, **kwargs):
+        stub.pano = None if stub.calls >= 11 else stub.pano
+        return real(url, **kwargs)
+    stub.get = black_after_the_walk
+    assert Panorama("p").failure == "unavailable"
+
+    def small(url, **kwargs):
+        body = io.BytesIO()
+        Image.new("RGB", (256, 256), (90, 90, 90)).save(body, format="PNG")
+        return types.SimpleNamespace(status_code=200, content=body.getvalue())
+    stub.get = small
+    assert Panorama("p").failure == "unavailable"
+
+
+def test_an_unexpected_error_is_a_retryable_failure_with_a_traceback(google, monkeypatch, caplog):
+    google(whole_pano(8192))
+    monkeypatch.setattr(pano_module, "seam_step", lambda *a: 1 / 0)
+    assert Panorama("p").failure == "unavailable"
+    assert "ZeroDivisionError" in caplog.text
+
+
+def test_the_walk_stops_at_the_widest_panorama(google):
+    """Even if Google never gave a black tile."""
+    stub = google(np.tile(whole_pano(8192), (1, 3, 1)))
+    Panorama("p")
+    assert stub.calls == 11 + 16 * 8
 
 
 @pytest.mark.parametrize("cell", [(5, 2), (9, 2), (15, 2), (3, 6), (15, 7)])

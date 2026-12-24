@@ -288,13 +288,14 @@ def parse_tilt_fields():
 
 
 def parse_recorded_size():
-    """The panorama's (width, height) from the optional pano_width and pano_height fields, or None if either is absent.
+    """The panorama's (width, height) from the optional pano_width and pano_height fields, or None if either is absent
+    or they are not 2:1, as every panorama is: the image's own checks are then all there is.
 
     Example: pano_width=16384, pano_height=8192 -> (16384, 8192).
     """
     width = parse_float("pano_width", nan_is_none=True, lo=1, hi=MAX_PANO_WIDTH)
     height = parse_float("pano_height", nan_is_none=True, lo=1, hi=MAX_PANO_WIDTH)
-    return None if width is None or height is None else (int(width), int(height))
+    return None if width is None or height is None or width != 2 * height else (int(width), int(height))
 
 
 # The WebP quality the training crops were written with (sidewalk-validator-ai data_generation.save_webp).

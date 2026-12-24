@@ -84,11 +84,17 @@ MAX_ASPECT_ERROR = 0.01
 
 # Google answers a tile past the panorama's edge, and every tile of a panorama it no longer has, with a 200 and an
 # all-black image. Anything else that isn't an image (a timeout, a 429, a 5xx) says nothing about the panorama.
+TILE_SIZE = 512
 TILE_ATTEMPTS = 3
 TILE_RETRY_WAIT = 0.5
 # No new tile request starts this long after the first, so a slow Google can't reach gunicorn's 120 s worker timeout,
 # which would kill the worker and reload every model.
 DOWNLOAD_BUDGET = 45
+
+
+# How far, in gray levels, a repeat of the panorama's first columns may be from them. 14 old panoramas (2026-12): 0.05 to
+# 0.82, against 8 or more for any other columns.
+MAX_REPEAT_DIFFERENCE = 2
 
 
 class TileUnavailable(Exception):
@@ -124,6 +130,8 @@ def frame_problem(width, height, recorded_size=None):
     """
     if height <= 0 or abs(width / height - 2) >= MAX_ASPECT_ERROR:
         return f"{width}x{height} is not 2:1"
+    if width < TILE_SIZE:
+        return f"{width}x{height} is too small"
     if recorded_size is not None and width >= MIN_NATIVE_WIDTH:
         halvings = math.log2(recorded_size[0] / width)
         if abs(halvings - round(halvings)) > 0.01:
@@ -133,8 +141,30 @@ def frame_problem(width, height, recorded_size=None):
 
 # How far apart the two edge columns of a panorama may be, in units of the usual step between neighboring columns.
 # On 15,552 full-size store files of known size (2026-12), all 201 wrong-frame ones were above 5.8, and all but 3 of the
-# 15,351 sound ones below 4 (99.9% below 2.6). Those 3 are then downloaded instead.
+# 15,351 others below 4 (99.9% below 2.5). Those 3 have the right frame and a black tile at an edge; MAX_STORE_WIDTH
+# clears them.
 MAX_SEAM_STEP = 4.0
+
+# The widest panorama Google has. A store file this wide can't be a cut-off one, only a smaller one padded with black.
+MAX_STORE_WIDTH = 16384
+
+# The brightest a pixel of black filler gets (JPEG bleeds a little of the picture into it).
+MAX_FILLER = 8
+
+# The share of the middle rows that may be blank (one color all the way around, to within MAX_ROW_SPREAD gray levels).
+# None of those store files had a single blank row there, except one whose middle is all black.
+MAX_BLANK_ROWS = 0.05
+MAX_ROW_SPREAD = 4
+
+
+def edge_samples(image):
+    """Gray values in every 4th of the middle half of the rows: (edges, left, right). ``edges`` holds the image's first
+    and last column; ``left`` and ``right`` hold 400 columns spread over the image and the ones next to them."""
+    height, width = image.shape[:2]
+    at = np.linspace(1, width - 3, 400).astype(int)
+    columns = image[height // 4:3 * height // 4:4, np.concatenate([[0, width - 1], at, at + 1])]
+    gray = cv2.cvtColor(np.ascontiguousarray(columns), cv2.COLOR_BGR2GRAY).astype(np.float32)
+    return gray[:, :2], gray[:, 2:402], gray[:, 402:]
 
 
 def seam_step(image):
@@ -143,40 +173,48 @@ def seam_step(image):
     the full circle, since the two edge columns are then neighbors too.
 
     This finds a wrong frame without knowing the panorama's real size: a cut-off panorama ends somewhere else than it
-    starts, and one padded with black ends in black.
+    starts, and one padded with black ends in black. sidewalk-panorama-tools' ``seam_mae`` is the same idea; that is
+    an absolute difference over all rows with no limit set, so a dark or a busy scene shifts it, and here it leaves less
+    room between the two groups.
 
     Example: seam_step(whole_pano) -> 1.0; seam_step(whole_pano[:6656, :13312]) -> 17 or so.
     """
-    height, width = image.shape[:2]
-    band = image[height // 4:3 * height // 4]
-    left = np.linspace(1, width - 3, 400).astype(int)
-    columns = band[:, np.concatenate([[0, width - 1], left, left + 1])]
-    gray = cv2.cvtColor(np.ascontiguousarray(columns), cv2.COLOR_BGR2GRAY).astype(np.float32)
-    edge = np.abs(gray[:, 0] - gray[:, 1]).mean()
-    usual = np.median(np.abs(gray[:, 2:402] - gray[:, 402:]).mean(axis=0))
-    return float(edge / max(usual, 0.25))  # the floor keeps a flat, featureless image from dividing by zero
+    edges, left, right = edge_samples(image)
+    usual = np.median(np.abs(left - right).mean(axis=0))
+    return float(np.abs(edges[:, 0] - edges[:, 1]).mean() / max(usual, 0.25))  # the floor avoids dividing by zero
 
 
-def image_problem(image, recorded_size=None):
-    """Why a decoded image isn't the whole panorama, or None if it is: its size, then its seam.
+def image_problem(image, recorded_size=None, max_width=None):
+    """Why a decoded image isn't the whole panorama, or None if it is: its size, then its middle rows, then its seam.
 
     The seam is checked even when the size fits the recorded one, since the record was wrong in the same way as the
     file for some panoramas in the past.
+
+    Args:
+        image (numpy.ndarray): (H, W, 3) uint8 BGR image.
+        recorded_size (tuple or None): see ``frame_problem``.
+        max_width (int or None): how wide the source's panoramas get at most. An image that wide with picture at both
+            its edges is neither cut off nor padded, so a step at its seam is its own (a missing tile there, or an
+            exposure that drifts around the circle) and x and y point at the right spot.
     """
     problem = frame_problem(image.shape[1], image.shape[0], recorded_size)
-    if problem is None and not image.any():
-        problem = "it is all black"
-    if problem is None:
-        step = seam_step(image)
-        if step > MAX_SEAM_STEP:
-            problem = f"its edges don't meet (seam step {step:.1f}), so it is cut off or padded"
-    return problem
+    if problem is not None:
+        return problem
+    edges, left, _ = edge_samples(image)
+    blank = float((np.ptp(left, axis=1) <= MAX_ROW_SPREAD).mean())
+    if blank > MAX_BLANK_ROWS:
+        return f"{blank:.0%} of its middle rows are blank"
+    step = seam_step(image)
+    whole_circle = image.shape[1] == max_width and (edges <= MAX_FILLER).mean(axis=0).max() < 0.5
+    if step > MAX_SEAM_STEP and not whole_circle:
+        return f"its edges don't meet (seam step {step:.1f}), so it is cut off or padded"
+    return None
 
 
 def read_store_file(path):
     """(image, problem) for a path in the pano store, laid out <store>/<city>/<id[:2]>/<id>.jpg: (array, None),
-    (None, None) if there is no such file, or (None, problem) if that can't be told now: the file doesn't decode, or
-    the store has dropped off (an I/O error, or an empty folder where it is mounted)."""
+    (None, None) if there is no such file, or (None, problem) if that can't be told now: the file doesn't decode or was
+    cut short, or the store has dropped off (an I/O error, or an empty folder where it is mounted)."""
     try:
         os.stat(path)
     except FileNotFoundError:
@@ -188,6 +226,15 @@ def read_store_file(path):
         return None, f"the pano store {store} is empty or missing" if gone else None
     except OSError as e:
         return None, f"{type(e).__name__}: {e}"
+    try:
+        with open(path, "rb") as f:
+            start = f.read(2)
+            f.seek(max(0, os.path.getsize(path) - 65536))
+            end = f.read()
+    except OSError as e:
+        return None, f"{type(e).__name__}: {e}"
+    if start == b"\xff\xd8" and b"\xff\xd9" not in end:
+        return None, "cut short: no JPEG end marker"  # OpenCV would decode it, with gray for the missing part
     image = cv2.imread(path)
     return image, "unreadable" if image is None else None
 
@@ -220,7 +267,7 @@ class Panorama:
             cached, problem = read_store_file(cached_image_path)
             unreadable = problem is not None
             if cached is not None:
-                problem = image_problem(cached, recorded_size)
+                problem = image_problem(cached, recorded_size, max_width=MAX_STORE_WIDTH)
             if problem is not None:
                 logger.warning("Bad store file for panorama %s: %s (%s); trying Google", pano_id, problem,
                                cached_image_path)
@@ -245,6 +292,9 @@ class Panorama:
                     self.image_source = "download"
             except TileUnavailable as e:
                 logger.warning("Google gave no usable answer for panorama %s: %s", pano_id, e)
+                self.failure = "unavailable"
+            except Exception:  # e.g. an answer Google never gave before; a label should wait for a fix, not be lost
+                logger.exception("Download of panorama %s failed", pano_id)
                 self.failure = "unavailable"
 
         elapsed = time.perf_counter() - start
@@ -271,7 +321,10 @@ class Panorama:
                 response = SESSION.get(url, headers=HEADERS, timeout=TILE_TIMEOUT)
                 if response.status_code == 200:
                     tile = np.asarray(Image.open(io.BytesIO(response.content)).convert("RGB"))
-                    return tile if tile.any() else None
+                    if tile.shape[:2] == (TILE_SIZE, TILE_SIZE):
+                        return tile if tile.any() else None
+                    problem = f"a {tile.shape[1]}x{tile.shape[0]} tile"
+                    continue
                 problem = f"status {response.status_code}"
                 if response.status_code in (400, 404):
                     raise TileRefused(problem)
@@ -283,14 +336,14 @@ class Panorama:
 
     def _tile_columns(self, zoom):
         """How many columns of tiles the panorama has at ``zoom``, or None if it has none there. Walks right along a row
-        near the middle, where a panorama always has content, until a tile is black."""
+        near the middle, where a panorama always has content, until a tile is black or the grid ends."""
         x, y = 5, 2
         try:
             if self._fetch_tile(x, y, zoom) is None:
                 return None
         except TileRefused:
             return None
-        while self._fetch_tile(x + 1, y, zoom) is not None:
+        while x + 1 < 2 ** zoom and self._fetch_tile(x + 1, y, zoom) is not None:
             x += 1
         return x + 1
 
@@ -309,17 +362,25 @@ class Panorama:
         cells = [(x, y) for y in range(rows) for x in range(columns)]
         with ThreadPoolExecutor(max_workers=100) as executor:
             tiles = list(executor.map(lambda cell: self._fetch_tile(*cell, zoom), cells))
-        size = next(tile for tile in tiles if tile is not None).shape[0]
-        canvas = np.zeros((rows * size, columns * size, 3), dtype=np.uint8)
+        canvas = np.zeros((rows * TILE_SIZE, columns * TILE_SIZE, 3), dtype=np.uint8)
         for (x, y), tile in zip(cells, tiles):
             if tile is not None:
-                canvas[y * size:(y + 1) * size, x * size:(x + 1) * size] = tile
+                canvas[y * TILE_SIZE:(y + 1) * TILE_SIZE, x * TILE_SIZE:(x + 1) * TILE_SIZE] = tile
 
-        # Cut the black filler that pads the last column and row of tiles. The frame starts at the top left and is 2:1,
-        # so its width gives its height: black at the panorama's own bottom edge stays part of it.
-        filled = canvas.any(axis=2)
+        # Cut what pads the last column and row of tiles. The frame starts at the top left and is 2:1, so its width
+        # gives its height: black at the panorama's own bottom edge stays part of it.
+        filled = canvas.max(axis=2) > MAX_FILLER
+        if not filled.any():
+            raise TileUnavailable("every tile is black now")
         right, bottom = (int(np.flatnonzero(filled.any(axis=axis))[-1]) + 1 for axis in (0, 1))
         width = min(max(right, 2 * bottom), canvas.shape[1])
+        # On the right the padding is not black when the panorama ends inside a tile: Google repeats the panorama's
+        # first columns there (a 3328 px one comes as 3584 px).
+        extra = width - 2 * bottom
+        if 0 < extra < TILE_SIZE:
+            repeat = cv2.absdiff(canvas[:bottom, 2 * bottom:width], canvas[:bottom, :extra]).mean()
+            if repeat < MAX_REPEAT_DIFFERENCE:
+                width = 2 * bottom
         return cv2.cvtColor(canvas[:width // 2, :width], cv2.COLOR_RGB2BGR)
 
     def get_equi(self):
