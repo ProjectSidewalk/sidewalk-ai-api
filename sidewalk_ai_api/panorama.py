@@ -99,6 +99,10 @@ class TileRefused(TileUnavailable):
     """Google answered 400 or 404: it doesn't know this panorama id. Not worth retrying."""
 
 
+# A narrower image is somebody's resized copy, whose width says nothing about the panorama's own.
+MIN_NATIVE_WIDTH = 5000
+
+
 def frame_problem(width, height, recorded_size=None):
     """Why an image of this size can't be read as the whole panorama, or None if it can.
 
@@ -106,7 +110,8 @@ def frame_problem(width, height, recorded_size=None):
     store don't: a 13312x6656 file of a 16384x8192 panorama is its top-left 81%, and a 16384x8192 file of a
     13312x6656 panorama has black filler on the right and bottom (issue #32). Street View panoramas come in halvings of
     one full size, so an image of the right panorama is the recorded width times a power of two (a smaller or larger
-    copy is fine), and those two mix-ups, 13:16, never are.
+    copy is fine), and those two mix-ups, 13:16, never are. An image under MIN_NATIVE_WIDTH passes unless it isn't 2:1:
+    a 4096 px copy is made from panoramas of any width.
 
     Args:
         width, height (int): the image's size.
@@ -119,7 +124,7 @@ def frame_problem(width, height, recorded_size=None):
     """
     if height <= 0 or abs(width / height - 2) >= MAX_ASPECT_ERROR:
         return f"{width}x{height} is not 2:1"
-    if recorded_size is not None:
+    if recorded_size is not None and width >= MIN_NATIVE_WIDTH:
         halvings = math.log2(recorded_size[0] / width)
         if abs(halvings - round(halvings)) > 0.01:
             return f"{width}x{height} is not the recorded {recorded_size[0]}x{recorded_size[1]} frame"
@@ -152,9 +157,11 @@ def seam_step(image):
 
 
 def store_file_problem(image, recorded_size=None):
-    """Why a decoded store file isn't the whole panorama, or None if it is: its size, then its seam."""
-    problem = frame_problem(image.shape[1], image.shape[0], recorded_size)
-    if problem is None:
+    """Why a decoded store file isn't the whole panorama, or None if it is: its size, then, unless the recorded size
+    has settled it, its seam."""
+    height, width = image.shape[:2]
+    problem = frame_problem(width, height, recorded_size)
+    if problem is None and (recorded_size is None or width < MIN_NATIVE_WIDTH):
         step = seam_step(image)
         if step > MAX_SEAM_STEP:
             problem = f"its edges don't meet (seam step {step:.1f}), so it is cut off or padded"
@@ -165,8 +172,8 @@ class Panorama:
     """A panorama as an 8192x4096 BGR array, from the store or from Google.
 
     After construction either ``panorama_image`` is set and covers the whole sphere, or it is None and ``failure``
-    says why: ``"missing"`` (Google has no such panorama, and the store had no file for it), or ``"unavailable"``
-    (it may well exist: Google didn't answer properly, or the only copy is a store file with the wrong frame).
+    says why: ``"missing"`` (Google has no such panorama, and the store has no whole copy, so trying again can't help),
+    or ``"unavailable"`` (another try may work: Google didn't answer properly, or the store file couldn't be read).
 
     Args:
         pano_id (str): the Street View panorama id.
@@ -181,7 +188,7 @@ class Panorama:
         self.recorded_size = recorded_size
 
         start = time.perf_counter()
-        bad_cache = False
+        unreadable = False
         native = None
 
         # Attempt to read a cached image. If there is none, or it isn't the whole panorama, download directly.
@@ -193,7 +200,7 @@ class Panorama:
                 self.panorama_image = cv2.resize(cached, (8192, 4096), interpolation=cv2.INTER_LINEAR)
                 self.image_source = "cache"
             else:
-                bad_cache = True
+                unreadable = cached is None
                 logger.warning("Bad store file for panorama %s: %s (%s); trying Google", pano_id, problem,
                                cached_image_path)
 
@@ -202,7 +209,7 @@ class Panorama:
                 image = self._fetch_panorama()
                 problem = None if image is None else frame_problem(image.shape[1], image.shape[0], recorded_size)
                 if image is None:
-                    self.failure = "unavailable" if bad_cache else "missing"
+                    self.failure = "unavailable" if unreadable else "missing"
                 elif problem:
                     logger.warning("Bad download for panorama %s: %s", pano_id, problem)
                     self.failure = "unavailable"

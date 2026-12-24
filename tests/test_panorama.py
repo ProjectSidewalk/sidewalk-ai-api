@@ -94,6 +94,7 @@ def store(tmp_path):
     (13312, 6656, (16384, 8192), False),                                     # cut off
     (16384, 8192, (13312, 6656), False), (16384, 8192, (3328, 1664), False),  # padded with black
     (8192, 4096, (13312, 6656), False),
+    (4096, 2048, (13312, 6656), True),                                       # a resized copy: its seam decides
     (13312, 8192, None, False), (16384, 6656, (16384, 8192), False), (100, 0, None, False),
 ])
 def test_frame_problem(width, height, recorded, ok):
@@ -120,11 +121,11 @@ def test_a_whole_store_file_is_used_unchanged(google, store):
 @pytest.mark.parametrize("bad, recorded", [
     (CUT_OFF, (16384, 8192)), (CUT_OFF, None), (PADDED, (13312, 6656)), (PADDED, None), (FULL[:1250], None)])
 def test_a_wrong_frame_store_file_is_never_used(google, store, caplog, bad, recorded):
-    """With or without the recorded size: with nothing at Google the label can wait, and with a panorama there, that is
-    used instead. Either way the log names the panorama, so the store can be repaired."""
+    """With or without the recorded size: Google's panorama is used instead, and if it has none there is no panorama at
+    all. Either way the log names the file, so the store can be repaired."""
     path = store(bad)
     pano = Panorama("badpano", path, recorded)
-    assert pano.panorama_image is None and pano.failure == "unavailable"
+    assert pano.panorama_image is None and pano.failure == "missing"
     assert "badpano" in caplog.text and path in caplog.text
 
     whole = whole_pano(6656 if bad is PADDED else 8192)
