@@ -43,8 +43,19 @@ sidecar parity_expected.provenance.json must say the rows were generated on this
 INTER_CUBIC resize is not bit-identical between arm64 and x86_64 (one level on 2.5-4.2% of crop values, up to 0.05 in
 p). `--allow-other-arch` downgrades that to a warning.
 
-Know what the rows can and cannot tell. Nearly all judged rows are saturated (expected p(incorrect) below 0.01 or above
-0.99): a row in between moves too much from one correct GPU to another to be judged.
+What the judged rows can see. Tried on the real server (API 1.2.2, 2026-12-24): a correct one passes on all seven GPU
+models tried (largest difference 0.003; 2080 Ti, RTX 6000, A40, A100, L40, L40S, H200). These all fail: a crop one pixel
+too large or too small, a crop 5% too large, red and blue swapped in the crop or for the depth model, the pose ignored,
+another resize filter for the panorama or the crop, WebP quality 80. So do another type's validator, one that always
+gives the same answer, and any other revision or map.
+
+What they cannot see: a passing run says nothing about these.
+- The WebP round trip being skipped: one row notices, by 0.0124 against the limit of 0.01, so don't count on it. The
+  scores it moves are the same ones that differ between correct machines. tests/test_app.py checks the step in the code.
+- The torchvision image processor in place of the PIL one, or float16 weights: at most 0.003 on judged rows.
+- A small loss of quality: nearly all judged rows are saturated (p(incorrect) below 0.01 or above 0.99).
+- The taggers' tags and scores: only their revision is checked. regression/compare.py compares those with production.
+- Another panorama size, the download from Google, and label types without rows here.
 
 Exit status: 0 when every smoke-set row is within tolerance, every response parses, and no request errored;
 1 otherwise; 2 when a preflight check fails.
@@ -69,6 +80,8 @@ from compare import load_api_key  # noqa: E402
 from sidewalk_ai_api.model_map import MODEL_MAP, accuracy_map_sha256  # noqa: E402  (plain data; no model code is imported)
 
 DEFAULT_EXPECTED = os.path.join(HERE, "parity_expected.csv")
+NOT_SEEN = ("Not visible to this test, even when it passes: a skipped WebP step, a small loss of quality, and the tags "
+            "(only the tagger's revision is checked).")
 RESULT_FIELDS = ["point_id", "pose", "label_type", "in_smoke_set", "expected_p_incorrect", "expected_accuracy", "status",
                  "served_p_incorrect", "abs_diff", "served_accuracy", "accuracy_diff", "verdict", "problems"]
 
@@ -324,11 +337,12 @@ def main():
     print(f"\n{len(smoke)} smoke-set rows of {len(results)}: {failures} failed (p over {args.tolerance}, a wrong revision or "
           f"map, or a response the website could not use), {errors} errors"
           + (f", max |diff| {max(diffs):.4f}" if diffs else ""))
-    if first_source and first_source != "cache":
+    wrong_source = first_source and first_source != "cache"
+    if wrong_source:
         print(f"WARNING: image_source was {first_source!r}, not 'cache': the sample pano is not in the cache under "
               f"city {args.city!r} and pano id {args.panorama_id!r}, so the served pixels are not the parity pano's.")
-        return 1
-    return 1 if failures or errors or not smoke else 0
+    print(NOT_SEEN)
+    return 1 if failures or errors or not smoke or wrong_source else 0
 
 
 if __name__ == "__main__":

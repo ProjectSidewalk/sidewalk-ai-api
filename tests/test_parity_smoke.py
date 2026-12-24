@@ -156,7 +156,9 @@ def smoke(monkeypatch, capsys):
         monkeypatch.setattr(ps.platform, "machine", lambda: "x86_64")
         monkeypatch.setattr(sys, "argv", ["parity_smoke.py"])
         code = ps.main()
-        return code, [line for line in capsys.readouterr().out.splitlines() if line.startswith("FAIL")]
+        out = capsys.readouterr().out.splitlines()
+        assert out[-1] == ps.NOT_SEEN   # a pass must not read as more than it is
+        return code, [line for line in out if line.startswith("FAIL")]
     return run
 
 
@@ -180,7 +182,8 @@ def test_one_judged_row_off_fails_and_an_unjudged_one_does_not(smoke):
 
 
 def test_the_response_checks_count(smoke):
-    """A wrong revision fails the run although every probability is right; so does an image that was downloaded."""
+    """A wrong revision fails the run although every probability is right; so do errors and a downloaded image."""
+    assert smoke(expected, lambda row, resp: {"error": "validation error"})[0] == 1
     assert smoke(expected, lambda row, resp: {**resp, "validator_revision": "0" * 40})[0] == 1
     assert smoke(expected, lambda row, resp: {**resp, "image_source": "download"})[0] == 1
 

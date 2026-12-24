@@ -1,6 +1,6 @@
 {
   "file": "parity_expected.csv",
-  "source": "sidewalk-validator-ai 91d26896a2ba5f8227299c14f57cea29784dd626 analysis/serving_parity.py train-worker, then this repo's regression/build_expected.py",
+  "source": "sidewalk-validator-ai e4eb4326f38b8a71dc28154dc5eef65f6137a1d7 analysis/serving_parity.py train-worker, then this repo's regression/build_expected.py",
   "generated_on": {
     "date": "2026-12-24",
     "machine": "x86_64",

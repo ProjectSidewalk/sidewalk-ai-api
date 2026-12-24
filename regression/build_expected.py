@@ -2,10 +2,9 @@
 Writes regression/parity_expected.csv and its provenance sidecar from fresh runs of training's own pipeline, so that the
 rows, the pinned validator revisions and the accuracy maps can't come from different models (issue #23).
 
-The runs are sidewalk-validator-ai's `analysis/serving_parity.py train-worker`, in training's environment. Its --device
-option is new in https://github.com/ProjectSidewalk/sidewalk-validator-ai/pull/149: use a checkout that has it. Run it
-on x86_64 like the server, on at least two different NVIDIA GPU models and once on the CPU. The more machines, the
-better the test knows what a correct server may answer:
+The runs are sidewalk-validator-ai's `analysis/serving_parity.py train-worker`, in training's environment, from master at
+e4eb432 or later (the merge of https://github.com/ProjectSidewalk/sidewalk-validator-ai/pull/149, which added --device).
+Run it on x86_64 like the server, on at least two NVIDIA GPU models and once on the CPU:
 
     train-worker --pano sample_pano.jpg --depth-checkpoint <vitb.pth> --api-dir <this checkout> --models \\
         --points <this checkout>/regression/parity_points.csv --device cuda --out <folder>
@@ -13,13 +12,13 @@ better the test knows what a correct server may answer:
 
 Then, from this repo's root (standard library only), with each run as "<GPU or CPU name>=<folder>":
 
-    python3 regression/build_expected.py --validator-ai-head <commit> --cpu "Xeon Gold 6330=runs/cpu" \\
-        --gpu "Tesla P100=runs/p100" --gpu "NVIDIA A40=runs/a40"
+    python3 regression/build_expected.py --validator-ai-head <commit> --cpu "Xeon Gold 6230=runs/cpu" \\
+        --gpu "NVIDIA A40=runs/a40" --gpu "Tesla P100=runs/p100"
 
 The first --gpu run gives the expected values; the others only say how far a correct machine may be from them.
 train-worker scores every model at the revision this checkout's model_map.py pins, and this script refuses runs at
 other revisions or with different inputs. `pytest tests/test_parity_smoke.py` then checks the files against model_map.py
-and accuracy_mappings/. To try new points, edit parity_points.csv (docs in parity_smoke.py say what the points are for).
+and accuracy_mappings/. To try new points, edit parity_points.csv (its note column says why each is there).
 """
 
 import argparse
@@ -42,9 +41,9 @@ def judged(p, harmless_p, crop_half):
     MAX_SPREAD, and its crop is not about to change by a pixel.
 
     `harmless_p` holds the row's p(incorrect) on the other machines and after a second WebP round trip. Uncertain rows
-    are fragile: two GPU models render views that differ by one grey level in 0.1% of the pixels, WebP amplifies that,
-    and p moved by up to 0.4. `crop_half` is 6100 / depth before int(): GPUs differ in its second decimal, so a value
-    next to a whole number can give another crop.
+    are fragile: a view that differs by one grey level in 0.1% of its pixels (GPU against CPU, or training's package
+    versions against the API's) moved p by up to 0.4. `crop_half` is 6100 / depth before int(): machines differ in its
+    second decimal, so a value next to a whole number can give another crop.
 
     >>> judged(0.9, [0.901, 0.899], 250.5), judged(0.9, [0.85], 250.5), judged(0.9, [0.9], 250.98)
     (True, False, False)
