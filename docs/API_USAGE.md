@@ -2,6 +2,10 @@
 
 This document provides a guide to using Project Sidewalk's AI API. We use this internally for AI auto validations and tagging.
 
+## Check the Server
+
+`GET /health` needs no key. It answers `200` with `{"status": "ok", "api_version": "..."}` when the models are loaded and the panorama folder is there, and `503` with `"status": "pano store missing"` when that folder isn't. While the server is down or loading its models, the https proxy answers instead. The server handles one request at a time, so allow a slow answer (up to 2 minutes) before calling it down.
+
 ## Process a Label
 
 This endpoint analyzes a single label at a specified coordinate within a given panorama. It returns a validation assessment and, for certain label types, a set of descriptive tags identifying potential issues (e.g., a curb ramp being too steep).

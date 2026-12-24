@@ -95,7 +95,7 @@ Last checked against the server 2026-10-26. Nothing here is secret; the key neve
   CI job or cron**: merging to `main` deploys nothing until someone runs the steps below on the server.
 - **Docker is rootless and per account.** There is no system Docker daemon; each account runs its own, so
   `docker ps` shows only your containers and **production belongs to whichever account started it**. Only that
-  account (or root) can stop it. It survives a reboot via `--restart unless-stopped` plus `loginctl enable-linger`.
+  account (or root) can stop it. It should survive a reboot: see "After a reboot" below.
   The NVIDIA runtime is already set up for rootless use, so `--gpus all` works without root.
 - **First-time setup** (once per account).
   1. Ask CSE IT (`support@cs.washington.edu`) for subordinate uid/gid ranges in `/etc/subuid` and `/etc/subgid`.
@@ -125,6 +125,14 @@ Last checked against the server 2026-10-26. Nothing here is secret; the key neve
      branches, so the production clone stays on `main`.
   6. Put the API key in `~/.sidewalk-ai-api.env` (`chmod 600`). It is the website stages' `SIDEWALK_AI_API_KEY`, so
      to change it, change both at the same time. Get it from the current deployer in person, never by chat or ticket.
+  7. `crontab -e` and add the line from the top of `docker_watch.sh`.
+- **After a reboot.** Docker tries to start the container once, when its daemon starts, and doesn't try again if the
+  GPU driver or the panorama folder wasn't there yet. `docker_watch.sh`, run every 5 minutes by cron, starts Docker and
+  the container when they are down, waits while the panorama folder is missing, and restarts a container that
+  can't see that folder. It can't help if lingering is off (step 4), and says so. Its messages:
+  `journalctl -t sidewalk-ai-api-watch`. To check from anywhere:
+  `curl https://sidewalk-ai-api.cs.washington.edu/health`. **To keep production down on purpose**, run
+  `docker update --restart=no sidewalk-ai-api` before `docker stop`; `./docker_start.sh` undoes that.
 - **Testing a branch first.** In the dev clone, `./docker_build.sh dev && ./docker_start.sh dev` runs a second
   instance beside production (another ~9-10 GB of VRAM; check `nvidia-smi`). `python3 regression/compare.py` then
   sends a fixed set of labels to both and reports every output that changed (its docstring explains the results).

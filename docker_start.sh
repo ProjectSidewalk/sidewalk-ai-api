@@ -8,6 +8,12 @@
 # paths must match: the mount puts the folder in the container and SIDEWALK_SCRAPES_DIR tells the app where it is.
 PANOS_DIR=/m-makeabilitylab/makeabilitylab/sidewalk_panos/Panoramas
 
+# Without the panoramas, one that Google no longer has is answered as gone for good, and the website never asks again.
+if [ -z "$(ls "$PANOS_DIR" 2>/dev/null | head -n 1)" ]; then
+  echo "The panorama folder $PANOS_DIR is empty or missing. Is it mounted? Nothing was started or stopped." >&2
+  exit 1
+fi
+
 # Pass "dev" to run a test instance alongside prod: the dev image (from `./docker_build.sh dev`) on port 60655, named so
 # it's easy to remove (`docker rm -f sidewalk-ai-api-dev`), and not restarted on reboot. It needs ~9-10 GB of VRAM on
 # top of prod's. Reach it from another machine with `ssh -L 60655:127.0.0.1:60655 <server>`.
@@ -29,4 +35,10 @@ docker run --gpus all --runtime nvidia -d -p 127.0.0.1:$PORT:5000 --name $IMAGE 
       -e SIDEWALK_AI_API_KEY \
       -e SIDEWALK_SCRAPES_DIR=$PANOS_DIR \
       -v $PANOS_DIR:$PANOS_DIR:ro \
-      $IMAGE
+      $IMAGE || exit 1
+
+# Rootless Docker stops at logout, and doesn't start at boot, unless the account lingers.
+if [ -z "$1" ] && [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" != yes ]; then
+  echo "WARNING: lingering is off for $(id -un), so production will not survive a reboot." \
+       "Ask CSE IT to run: sudo loginctl enable-linger $(id -un)" >&2
+fi
