@@ -303,6 +303,22 @@ def test_an_old_panorama_is_the_exact_frame_at_zoom_3(google, dark_rows):
     assert np.array_equal(pano.panorama_image, cv2.resize(whole[..., ::-1], (8192, 4096), interpolation=cv2.INTER_LINEAR))
 
 
+def test_the_width_of_a_faint_panorama_is_the_best_match_of_its_repeat():
+    """With little contrast, columns next to the repeat's start match too."""
+    old = np.round((whole_pano(3328) - 110.0) / 5 + 110).astype(np.uint8)
+    canvas = np.zeros((2048, 3584, 3), dtype=np.uint8)
+    canvas[:1664] = np.concatenate([old, old[:, :256]], axis=1)
+    assert cv2.absdiff(canvas[:1664, 3326:], canvas[:1664, :258]).mean() < pano_module.MAX_REPEAT_DIFFERENCE
+    assert pano_module.panorama_width(canvas) == 3328
+
+
+def test_black_rows_do_not_make_a_repeat():
+    """They match any others, so only rows with picture are compared."""
+    canvas = whole_pano(8192)
+    canvas[400:] = 0
+    assert pano_module.panorama_width(canvas) == 8192
+
+
 def test_a_download_whose_width_cannot_be_told_is_retryable():
     """With no contrast and a black floor, it matches a repeat of its own first columns at any width."""
     canvas = np.full((4096, 8192, 3), 90, dtype=np.uint8)
@@ -400,3 +416,8 @@ def test_the_download_stops_at_its_time_budget(google, monkeypatch):
     monkeypatch.setattr(pano_module, "DOWNLOAD_BUDGET", -1)
     stub = google(whole_pano(8192))
     assert Panorama("p").failure == "unavailable" and stub.calls == 0
+
+
+def test_the_slowest_download_ends_before_gunicorn_kills_the_worker():
+    """At 120 s. The last tile starts within the budget, and the session tries it twice."""
+    assert pano_module.DOWNLOAD_BUDGET + 2 * sum(pano_module.TILE_TIMEOUT) < 120
