@@ -4,7 +4,7 @@ from flask import Blueprint, Flask, current_app, g, request, jsonify
 from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 from PIL import Image
 from sidewalk_ai_api.panorama import Panorama
-from sidewalk_ai_api.model_map import (HOLD_BACK_CAP, HUB_ACCURACY_MAP, MODEL_MAP, accuracy_map_sha256,
+from sidewalk_ai_api.model_map import (HOLD_BACK_CAP, HUB_ACCURACY_MAP, MODEL_MAP, TAGGER_V2, accuracy_map_sha256,
                                        check_hub_accuracy_map, pinned_revision)
 from sidewalk_panorama_tools.geometry import label_view
 import cv2
@@ -157,6 +157,22 @@ with open('API_VERSION', 'r') as file:
 Models = namedtuple("Models", "depth taggers validators")
 
 
+def load_taggers():
+    """The tagger of each label type: the 2024 models, or with SIDEWALK_TAGGER_V2=1 the shared 2026 ensemble (its weights
+    come from the pinned HuggingFace upload, or from the file SIDEWALK_TAGGER_V2_FILE names)."""
+    if os.environ.get("SIDEWALK_TAGGER_V2") != "1":
+        from sidewalk_ai_api.tagger import ImageTagger
+        return {label_type: ImageTagger(label_type=label_type) for label_type in TAGGER_LABEL_TYPES}
+    from sidewalk_ai_api.tagger_v2 import TaggerEnsemble, TaggerV2
+    path = os.environ.get("SIDEWALK_TAGGER_V2_FILE")
+    if not path:
+        from huggingface_hub import hf_hub_download
+        path = hf_hub_download(f"projectsidewalk/{TAGGER_V2['repo']}", f"{TAGGER_V2['model_id']}.pth",
+                               revision=pinned_revision(TAGGER_V2, "tagger v2"))
+    ensemble = TaggerEnsemble(path)
+    return {label_type: TaggerV2(ensemble, label_type) for label_type in TAGGER_LABEL_TYPES}
+
+
 def load_models():
     """Loads every model onto the GPU, once per process (a minute or two). Exits with code 3 if there is no GPU,
     unless SIDEWALK_ALLOW_CPU=1, rather than silently running every model on the CPU; code 3 makes gunicorn stop
@@ -167,12 +183,11 @@ def load_models():
         sys.exit(3)
     check_accuracy_maps()
     # Imported here, not at the top, so tests can import this module without transformers or the submodule.
-    from sidewalk_ai_api.tagger import ImageTagger
     from sidewalk_ai_api.validator import ImageValidator
     from sidewalk_ai_api.depthanything import DepthAnythingPredictor
     return Models(
         depth=DepthAnythingPredictor(),
-        taggers={label_type: ImageTagger(label_type=label_type) for label_type in TAGGER_LABEL_TYPES},
+        taggers=load_taggers(),
         validators={label_type: ImageValidator(label_type=label_type) for label_type in VALIDATOR_LABEL_TYPES},
     )
 
@@ -333,11 +348,9 @@ def process():
         # The shared geometry (sidewalk-panorama-tools): a 90 degree view aimed at the label, 2048 px for the 8192 px
         # pano. In the level frame, a known camera_pitch gives the rig-tilt rotation (None when it is zero: pitch 0
         # and no roll, or beta 0); the rig frame never rotates.
+        pose = (camera_pitch, camera_roll, tilt_beta) if coord_frame == "level" and camera_pitch is not None else ()
         try:
-            if coord_frame == "level" and camera_pitch is not None:
-                view, tilt = label_view(label_x, label_y, 90, width // 4, camera_pitch, camera_roll, tilt_beta)
-            else:
-                view, tilt = label_view(label_x, label_y, 90, width // 4)
+            view, tilt = label_view(label_x, label_y, 90, width // 4, *pose)
         except ValueError as e:  # the package's own input checks (e.g. y_norm outside [0, 1]): the request's fault
             raise InvalidField(str(e))
         tilt_applied = tilt is not None
@@ -385,14 +398,24 @@ def process():
         classifier = models.taggers[label_type]
         try:
             with timed("tagger"):
-                tags_present, tags_not_present, confidence_scores = classifier.inference(perspective_image)
+                if hasattr(classifier, "view_fov"):  # TaggerV2: its own view of the label, with no depth sizing
+                    tag_view, tag_tilt = label_view(label_x, label_y, classifier.view_fov, classifier.input_size, *pose)
+                    tag_image = panorama.to_perspective_image(tag_view, tag_tilt)
+                    tag_image = Image.fromarray(cv2.cvtColor(tag_image, cv2.COLOR_BGR2RGB))
+                    tags_present, tags_not_present, confidence_scores, severity = classifier.assess(tag_image)
+                    entry = TAGGER_V2
+                    if severity is not None:
+                        response["severity"] = severity
+                else:
+                    tags_present, tags_not_present, confidence_scores = classifier.inference(perspective_image)
+                    entry = MODEL_MAP["tagger_models"][label_type]
             response.update({
                 "tags": tags_present,
                 "tags_not_present": tags_not_present,
                 "tag_scores": confidence_scores,
-                "tagger_model_id": MODEL_MAP["tagger_models"][label_type]["model_id"],
-                "tagger_training_date": MODEL_MAP["tagger_models"][label_type]["training_date"],
-                "tagger_revision": MODEL_MAP["tagger_models"][label_type]["revision"],
+                "tagger_model_id": entry["model_id"],
+                "tagger_training_date": entry["training_date"],
+                "tagger_revision": entry["revision"],
             })
         except Exception as e:
             logger.exception(f"Tagger failed for {label_type} label on panorama {panorama_id}")

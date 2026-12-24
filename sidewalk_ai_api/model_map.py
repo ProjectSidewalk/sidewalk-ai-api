@@ -62,6 +62,14 @@ def pinned_revision(entry, what="model"):
     return revision
 
 
+# The 2026 tagger: one upload for all four label types, served only with SIDEWALK_TAGGER_V2=1 (main.load_taggers).
+TAGGER_V2 = {
+    "model_id": "tagger-v2-b",
+    "training_date": "12-24-2026",
+    "repo": "sidewalk-tagger-ai-v2",
+    "revision": PLACEHOLDER_REVISION
+}
+
 MODEL_MAP = {
     "tagger_models": {
         "crosswalk": {
