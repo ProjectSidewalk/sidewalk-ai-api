@@ -4,6 +4,7 @@ in the bare environment cron gives them, against stand-ins for docker, systemctl
 import fcntl
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -16,6 +17,7 @@ START = "docker start sidewalk-ai-api"
 RESTART = "docker restart -t 30 sidewalk-ai-api"
 
 # Each stand-in first reads the test's settings from a file, because the scripts themselves run without them.
+# docker inspect, curl and flock fail on any other arguments than the ones the real commands need.
 # `timeout` sets TIMED, so that a command that could hang and was called without it is logged as "untimed".
 FAKES = {
     "docker": """
@@ -23,10 +25,11 @@ echo "docker $*" >> "$LOG"
 [ -n "$TIMED" ] || echo "untimed docker $*" >> "$LOG"
 case "$*" in
   info) [ "$DOCKER_HOST" = "unix://$RUN/docker.sock" ] && [ -e "$TMP/docker_up" ] ;;
-  *RestartPolicy*) [ -n "$POLICY" ] && echo "$POLICY" ;;
-  *Mounts*) echo "/another/mount$STORE" ;;
-  *Config.Env*) printf '%s\\n' PATH=/bin SIDEWALK_AI_API_KEY=k "$STORE_VAR=$STORE" OLD_SIDEWALK_SCRAPES_DIR=/x ;;
-  *State*) [ -n "$STATE" ] && echo "$STATE" ;;
+  "container inspect -f {{.HostConfig.RestartPolicy.Name}} sidewalk-ai-api") [ -n "$POLICY" ] && echo "$POLICY" ;;
+  "container inspect -f {{range .Config.Env}}{{println .}}{{end}} sidewalk-ai-api")
+    printf '%s\\n' PATH=/bin SIDEWALK_AI_API_KEY=k "$STORE_VAR=$STORE" OLD_SIDEWALK_SCRAPES_DIR=/x ;;
+  "container inspect -f {{.State.Status}} sidewalk-ai-api") [ -n "$STATE" ] && echo "$STATE" ;;
+  *inspect*) echo "unexpected: docker $*" >&2; exit 1 ;;
   start*) exit "${START_EXIT:-0}" ;;
   restart*) exit "${RESTART_EXIT:-0}" ;;
   run*) exit "${RUN_EXIT:-0}" ;;
@@ -39,10 +42,14 @@ case "$*" in *"start docker"*) [ -n "$DOCKER_LATE$DOCKER_BROKEN" ] || touch "$TM
     "sleep": '[ -z "$DOCKER_LATE" ] || touch "$TMP/docker_up"',
     "curl": """
 case "$*" in *--max-time*) ;; *) echo "untimed curl $*" >> "$LOG" ;; esac
+for option in "-s" "-o /dev/null" "-w %{http_code}"; do
+  case " $* " in *" $option "*) ;; *) echo "curl was not given $option" >&2; exit 2 ;; esac
+done
 case "$*" in *" http://127.0.0.1:60654/health") printf %s "$HTTP" ;; *) printf 000 ;; esac""",
     "ls": '[ -n "$TIMED" ] || echo "untimed ls $*" >> "$LOG"\nexec /bin/ls "$@"',
     "timeout": 'shift; TIMED=1 exec "$@"',
-    "flock": f'exec {shlex.quote(sys.executable)} -ISc "import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)"'
+    "flock": '[ "$*" = "-n 9" ] || exit 1\n'
+             f'exec {shlex.quote(sys.executable)} -ISc "import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)"'
              ' 2>/dev/null',
     "loginctl": 'echo "$LINGER"; [ -n "$LINGER" ]',
 }
@@ -71,10 +78,15 @@ def run(tmp_path):
                     "docker_start.sh": ("/m-makeabilitylab/makeabilitylab/sidewalk_panos/Panoramas", str(store))}[script]
         assert old in text
         (tmp_path / script).write_text(text.replace(old, shlex.quote(new)))
+        shutil.copymode(os.path.join(ROOT, script), tmp_path / script)
         env = {"HOME": str(tmp_path), "PATH": path}
         if script == "docker_start.sh":
             env["SIDEWALK_AI_API_KEY"] = "k"
-        r = subprocess.run(["/bin/bash", str(tmp_path / script), *args], env=env, capture_output=True, text=True)
+        # Cron runs the watch script itself, so it must be executable. docker_start.sh has no #! line; a shell runs it.
+        command = [str(tmp_path / script), *args]
+        if script == "docker_start.sh":
+            command.insert(0, "/bin/bash")
+        r = subprocess.run(command, env=env, capture_output=True, text=True)
         run.calls = (tmp_path / "log").read_text().splitlines()
         if script == "docker_watch.sh":
             assert [c for c in run.calls if c.startswith("untimed")] == []
@@ -92,7 +104,13 @@ def test_watch_is_silent_and_leaves_a_running_container_alone(run, http):
 
 @pytest.mark.parametrize("state", ["exited", "created"])
 def test_watch_starts_a_container_that_is_down(run, state):
-    assert run(STATE=state)[1] == [START]
+    r, acted = run(STATE=state)
+    assert acted == [START] and f"is {state}; starting it" in r.stdout
+
+
+def test_watch_leaves_a_container_that_docker_is_restarting(run):
+    r, acted = run(STATE="restarting", HTTP="503")
+    assert r.returncode == 0 and "is restarting" in r.stdout and acted == []
 
 
 def test_watch_reports_a_failed_start(run):
@@ -101,7 +119,8 @@ def test_watch_reports_a_failed_start(run):
 
 
 def test_watch_restarts_a_container_that_cannot_see_the_store(run):
-    assert run(HTTP="503")[1] == [RESTART]
+    r, acted = run(HTTP="503")
+    assert acted == [RESTART] and "restarting it" in r.stdout
 
 
 def test_watch_restarts_at_most_once_an_hour(run):
@@ -167,7 +186,8 @@ def test_watch_waits_for_the_store(run, state, http):
 @pytest.mark.parametrize("late", ["", "1"])   # late: systemctl returns before Docker answers
 def test_watch_starts_docker_first(run, late):
     (run.tmp / "docker_up").unlink()
-    assert run(STATE="exited", DOCKER_LATE=late)[1] == ["systemctl --user start docker.service", START]
+    r, acted = run(STATE="exited", DOCKER_LATE=late)
+    assert "Docker is not answering" in r.stdout and acted == ["systemctl --user start docker.service", START]
     assert [c for c in run.calls if c.startswith("systemctl")] == [
         "systemctl --user daemon-reload", "systemctl --user reset-failed docker.service",
         "systemctl --user start docker.service"]
@@ -194,11 +214,22 @@ def test_watch_names_a_command_that_cron_cannot_find(run, command):
 
 
 def test_start_refuses_without_the_store_and_leaves_the_old_container(run):
+    (run.tmp / "empty").mkdir()   # what an unmounted folder looks like
     (run.tmp / "file").touch()
-    for store in (run.tmp / "missing", run.tmp / "file"):
+    for store in (run.tmp / "empty", run.tmp / "missing", run.tmp / "file"):
         r, acted = run("docker_start.sh", store=store)
         assert r.returncode == 1 and "Is it mounted?" in r.stderr and acted == []
     assert "Usage" in run("docker_start.sh", "prod", store=run.tmp / "missing")[0].stderr
+
+
+def test_start_runs_the_container_the_watch_script_expects(run):
+    _, acted = run("docker_start.sh")
+    store = run.tmp / "store"
+    for option in ("--restart unless-stopped", "--name sidewalk-ai-api", "-p 127.0.0.1:60654:5000",
+                   f"-e SIDEWALK_SCRAPES_DIR={store}", f"-v {store}:{store}:ro"):
+        assert f" {option} " in acted[-1]
+    _, acted = run("docker_start.sh", "dev")
+    assert " --name sidewalk-ai-api-dev " in acted[-1] and "--restart" not in acted[-1]
 
 
 def test_start_warns_when_a_reboot_would_end_it(run):
@@ -216,10 +247,12 @@ def test_start_fails_when_docker_run_does(run):
 
 def test_health(tmp_path, monkeypatch):
     client = main.create_app(main.Models(None, {}, {})).test_client()
-    for scrapes, status in ((None, 200), (str(tmp_path), 503), (str(tmp_path / "missing"), 503)):
+    ok, missing = (200, "ok"), (503, "pano store missing")
+    for scrapes, expected in ((None, ok), (str(tmp_path), missing), (str(tmp_path / "missing"), missing)):
         monkeypatch.setattr(main, "SCRAPES_DIR", scrapes)
         r = client.get("/health")   # no key
-        assert r.status_code == status and r.get_json()["api_version"] == main.API_VERSION
+        assert (r.status_code, r.get_json()["status"]) == expected
+        assert r.get_json()["api_version"] == main.API_VERSION
     (tmp_path / "chicago-il").mkdir()
     monkeypatch.setattr(main, "SCRAPES_DIR", str(tmp_path))
     assert client.get("/health").status_code == 200
