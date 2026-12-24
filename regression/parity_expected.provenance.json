@@ -4,7 +4,7 @@
   "generated_on": {
     "date": "2026-12-24",
     "machine": "x86_64",
-    "cpu": "Intel(R) Xeon(R) Gold 6330 CPU @ 2.00GHz",
+    "gpu": "NVIDIA A40",
     "device": "cuda",
     "versions": {
       "python": "3.10.21",
@@ -21,6 +21,36 @@
     "panorama_sha256": "3a85e22b22b994986560f45e923c6ad42ec3e62e95a0131da278dc0b69b69706",
     "depth_checkpoint_sha256": "4dad67a7cc10b462bca48e6b8569c762b8eb3c1adada170a3851a6d3ba37bb3e"
   },
+  "runs": [
+    {
+      "name": "NVIDIA A40",
+      "device": "cuda",
+      "torch": "2.7.1+cu126",
+      "index_sha256": "3f906315afa1f587f39f46718d8c9caf44376800114ff77035080f80dff21fe6"
+    },
+    {
+      "name": "Tesla P100",
+      "device": "cuda",
+      "torch": "2.7.1+cu126",
+      "index_sha256": "9425739f5dcc29eb8f2f1555f17302eda8ede7287a0709611a8caeb4789ed0bc"
+    },
+    {
+      "name": "NVIDIA A100",
+      "device": "cuda",
+      "torch": "2.7.1+cu126",
+      "index_sha256": "36440b455c7cf4fcf50ad6c9251d75b5f3669ee085ad60216fa3bfc2d1f70495"
+    },
+    {
+      "name": "Xeon Gold 6230",
+      "device": "cpu",
+      "torch": "2.7.1+cu126",
+      "index_sha256": "fa36af34b0f412999054414c2cfeac4dcfc89a1617c0dd2200948c61bf3522a5"
+    }
+  ],
+  "judged_if": {
+    "max_spread": 0.002,
+    "min_crop_margin": 0.1
+  },
   "validator_revisions": {
     "crosswalk": "b8498b82ebeb6a4b69bfa1c2a1193a868fc97810",
     "curbramp": "6791a64185caa5e99c8b65a9bd5f05a73961d919",
@@ -35,5 +65,5 @@
     "surfaceproblem": "fa4eeec29dbcd164b1d08b43dcb877ef9b86ae19822f9b7bcf8971412742c49e",
     "nocurbramp": "8dc1f8309df13041bb6e027b720d41a2e0baa9491fb4e123c5e45c584dafbf26"
   },
-  "regenerate": "regression/build_expected.py (its docstring has the steps), on x86_64 with an NVIDIA GPU"
+  "regenerate": "regression/build_expected.py (its docstring has the steps), on x86_64 with NVIDIA GPUs"
 }

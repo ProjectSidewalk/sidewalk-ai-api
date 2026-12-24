@@ -1,17 +1,17 @@
 """
 Deploy smoke test: /process on the parity panorama must reproduce the probabilities training's pipeline produced.
 
-sidewalk-validator-ai's train/serve parity check (its docs/serving-parity-2026-10.md) ran both pipelines on one
-panorama (sidewalk-panorama-tools samples/sample_pano.jpg) at ten points and four poses, and wrote the validators'
-p(incorrect) for every case to parity_expected.csv here (a copy of its docs/serving-parity-2026-10/expected_process.csv).
-This script sends those rows to a running instance and requires |p(incorrect) - expected_p_incorrect| <= --tolerance
-for every row with in_smoke_set true. The others are reported but never fail: on them p moves with changes any correct
-server may show, such as another GPU model's rounding (regression/build_expected.py, `spread`).
+training's own code (sidewalk-validator-ai's analysis/serving_parity.py) scored one panorama (sidewalk-panorama-tools
+samples/sample_pano.jpg) at the points of parity_points.csv in three poses, and regression/build_expected.py wrote the
+validators' p(incorrect) for every case to parity_expected.csv. This script sends those rows to a running instance and
+requires |p(incorrect) - expected_p_incorrect| <= --tolerance for every row with in_smoke_set true. The others are
+reported but never fail: on them p moves by more than MAX_SPREAD between machines that are all correct, or the crop is
+about to change by a pixel (`judged` in build_expected.py).
 Every response is also parsed whole, the way the website's AiService parses it: a missing or mistyped field, a
-training date not in MM-dd-yyyy, an image_source outside the website's enum or a revision that is not a commit fails
-the row (the website would log and cast no vote). The served validation_estimated_accuracy must equal this checkout's
-accuracy_mappings/<type>.json at the served confidence (so an image built from other maps fails) and be within
---accuracy-tolerance of what the map gives within --tolerance of the expected confidence.
+training date not in MM-dd-yyyy or an image_source outside the website's enum fails the row (the website would log and
+cast no vote). The served validator_revision and tagger_revision must be the ones model_map.py pins, and the served
+validation_estimated_accuracy must equal this checkout's accuracy_mappings/<type>.json at the served confidence, so an
+image built from another checkout fails.
 
 One-time setup on the server: put the sample panorama in the pano cache the instance mounts, under a city named
 `parity`, so the instance reads it like any cached pano:
@@ -36,15 +36,15 @@ regenerate both with regression/build_expected.py (its docstring has the steps);
 p(incorrect) is `validation_score`
 when `validation_result` is `incorrect`, else 1 - `validation_score`.
 
-Before any request, two preflight checks can stop the run (exit 2): the CSV's validator_revision column must equal
-the revision model_map.py pins for every label type (a stale CSV fails with one line instead of 150), and the
+Before any request, three preflight checks can stop the run (exit 2): the rows must have been made with the maps in
+this checkout's accuracy_mappings/, the CSV's validator_revision column must equal
+the revision model_map.py pins for every label type (a stale CSV fails with one line instead of hundreds), and the
 sidecar parity_expected.provenance.json must say the rows were generated on this machine's CPU ISA, because opencv's
 INTER_CUBIC resize is not bit-identical between arm64 and x86_64 (one level on 2.5-4.2% of crop values, up to 0.05 in
 p). `--allow-other-arch` downgrades that to a warning.
 
-Know what the rows can and cannot tell: nearly all judged rows are saturated (expected p(incorrect) below 0.01 or above
-0.99), so they catch a wrong place, crop size, model or map, not a small loss of quality. The rows that are not judged
-are the sensitive ones; if many of them are far off, compare with production (regression/compare.py).
+Know what the rows can and cannot tell. Nearly all judged rows are saturated (expected p(incorrect) below 0.01 or above
+0.99): a row in between moves too much from one correct GPU to another to be judged.
 
 Exit status: 0 when every smoke-set row is within tolerance, every response parses, and no request errored;
 1 otherwise; 2 when a preflight check fails.
@@ -66,7 +66,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
 from compare import load_api_key  # noqa: E402
-from sidewalk_ai_api.model_map import MODEL_MAP  # noqa: E402  (plain data; no model code is imported)
+from sidewalk_ai_api.model_map import MODEL_MAP, accuracy_map_sha256  # noqa: E402  (plain data; no model code is imported)
 
 DEFAULT_EXPECTED = os.path.join(HERE, "parity_expected.csv")
 RESULT_FIELDS = ["point_id", "pose", "label_type", "in_smoke_set", "expected_p_incorrect", "expected_accuracy", "status",
@@ -88,7 +88,7 @@ def provenance_for(expected_path):
         return json.load(f)
 
 
-def preflight(rows, prov, allow_other_arch):
+def preflight(rows, prov, allow_other_arch, maps_dir=None):
     """Checks that can fail before a single request is sent. Returns a list of fatal messages (and prints warnings).
 
     Run this on the server host, not from a laptop: the ISA check compares the sidecar with platform.machine() of
@@ -115,6 +115,12 @@ def preflight(rows, prov, allow_other_arch):
         detail = "; ".join(f"{t}: rows {', '.join(revs)} vs pinned {pinned}" for t, (revs, pinned) in stale.items())
         fatal.append(f"parity_expected.csv is for other validator revisions than model_map.py pins ({detail}): "
                      f"regenerate it for the pinned revisions (see the docstring) before trusting this test")
+    if maps_dir:
+        edited = [t for t, sha in ((prov or {}).get("accuracy_mappings_sha256") or {}).items()
+                  if accuracy_map_sha256(os.path.join(maps_dir, f"{t}.json")) != sha]
+        if edited:
+            fatal.append(f"the expected rows were made with other accuracy maps than {maps_dir} holds ({', '.join(edited)}): "
+                         f"regenerate them (see the docstring)")
     if not prov:
         print("WARNING: no parity_expected.provenance.json next to the expected rows; the generating ISA is unknown")
         return fatal
@@ -122,8 +128,10 @@ def preflight(rows, prov, allow_other_arch):
     if not isinstance(gen, dict) or not gen:
         print("WARNING: the provenance sidecar has no generated_on block; the generating ISA is unknown")
         return fatal
-    print("expected values generated on: " + ", ".join(f"{k}={v}" for k, v in gen.items()
-                                                       if k in ("date", "platform", "cpu", "device", "opencv", "pillow")))
+    versions = gen.get("versions") or {}
+    print("expected values generated on: " + ", ".join(
+        f"{k}={v}" for k, v in {**gen, **{n: versions.get(n) for n in ("cv2", "PIL")}}.items()
+        if v and k in ("date", "platform", "cpu", "device", "gpu", "cv2", "PIL")))
     gen_arch = normalized_arch(gen.get("machine", ""))
     here = normalized_arch()
     if not gen_arch:
@@ -145,7 +153,6 @@ def preflight(rows, prov, allow_other_arch):
 # casts no vote. So every response is checked whole, not just its probabilities.
 WEBSITE_IMAGE_SOURCES = {"cache", "download"}
 TAGGER_LABEL_TYPES = {"crosswalk", "curbramp", "obstacle", "surfaceproblem"}
-REVISION = re.compile(r"[0-9a-f]{40}")
 DEFAULT_MAPS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "accuracy_mappings")
 
 
@@ -156,15 +163,6 @@ def lookup_accuracy(class_map, confidence):
         if float(threshold) <= confidence:
             accuracy = acc
     return accuracy
-
-
-def accuracy_range(class_map, confidence, tolerance):
-    """(lowest, highest) accuracy the map gives for a confidence within `tolerance` of `confidence`. Near 1 the map's
-    steps are 1e-6 apart and up to 0.4 high, so a harmless last-digit difference in p can cross several of them."""
-    low, high = confidence - tolerance, confidence + tolerance
-    inside = [acc for threshold, acc in class_map.items() if low <= float(threshold) <= high]
-    values = inside + [lookup_accuracy(class_map, low)]
-    return min(values), max(values)
 
 
 def check_response(resp, label_type, maps=None):
@@ -200,14 +198,14 @@ def check_response(resp, label_type, maps=None):
     accuracy = need("validation_estimated_accuracy", (int, float), lambda v: 0.0 <= v <= 1.0)
     need("validator_model_id", str, lambda v: v == f"sidewalk-validator-ai-{label_type}")
     need("validator_training_date", str, is_date, "not MM-dd-yyyy")
-    need("validator_revision", str, lambda v: bool(REVISION.fullmatch(v)), "not a 40-hex HuggingFace commit")
+    need("validator_revision", str, lambda v: v == MODEL_MAP["validator_models"][label_type]["revision"], "not the pinned one")
     if label_type in TAGGER_LABEL_TYPES:
         need("tags", list)
         need("tags_not_present", list)
         need("tag_scores", dict, lambda v: all(isinstance(x, (int, float)) for x in v.values()), "non-numeric score")
         need("tagger_model_id", str)
         need("tagger_training_date", str, is_date, "not MM-dd-yyyy")
-        need("tagger_revision", str, lambda v: bool(REVISION.fullmatch(v)), "not a 40-hex HuggingFace commit")
+        need("tagger_revision", str, lambda v: v == MODEL_MAP["tagger_models"][label_type]["revision"], "not the pinned one")
     if maps and result in ("correct", "incorrect") and score is not None and accuracy is not None:
         want = lookup_accuracy(maps[label_type][result], float(score))
         if abs(float(accuracy) - want) > 1e-9:
@@ -252,9 +250,6 @@ def main():
     ap.add_argument("--city", default="parity", help="cache folder the sample pano was put under (default parity)")
     ap.add_argument("--panorama-id", default="parityPano01")
     ap.add_argument("--timeout", type=float, default=120)
-    ap.add_argument("--accuracy-tolerance", type=float, default=0.02,
-                    help="how far the served accuracy may lie outside what the map gives within --tolerance of the "
-                         "expected confidence, on smoke-set rows (default 0.02)")
     ap.add_argument("--maps-dir", default=DEFAULT_MAPS_DIR,
                     help="this checkout's accuracy_mappings/, which the instance must reproduce exactly at the served "
                          "confidence (default: next to this script's repo; '' to skip)")
@@ -267,14 +262,15 @@ def main():
 
     with open(args.expected, newline="") as f:
         rows = list(csv.DictReader(f))
-    fatal = preflight(rows, provenance_for(args.expected), args.allow_other_arch)
+    maps_dir = args.maps_dir if args.maps_dir and os.path.isdir(args.maps_dir) else None
+    fatal = preflight(rows, provenance_for(args.expected), args.allow_other_arch, maps_dir)
     if fatal:
         for msg in fatal:
             print("FATAL: " + msg)
         return 2
     maps = None
-    if args.maps_dir and os.path.isdir(args.maps_dir):
-        maps = {t: json.load(open(os.path.join(args.maps_dir, f"{t}.json")))
+    if maps_dir:
+        maps = {t: json.load(open(os.path.join(maps_dir, f"{t}.json")))
                 for t in ("crosswalk", "curbramp", "nocurbramp", "obstacle", "surfaceproblem")}
     elif args.maps_dir:
         print(f"WARNING: {args.maps_dir} not found; the served map is not checked against this checkout")
@@ -305,18 +301,6 @@ def main():
                 acc_diff = abs(float(resp["validation_estimated_accuracy"]) - float(row["expected_accuracy"]))
                 rec.update(served_accuracy=f"{resp['validation_estimated_accuracy']:.4f}", accuracy_diff=f"{acc_diff:.4f}")
                 acc_text = f" accuracy {float(row['expected_accuracy']):.4f} served {resp['validation_estimated_accuracy']:.4f}"
-                off = acc_diff
-                if maps and resp["validation_result"] == row["expected_validation_result"]:
-                    p = float(row["expected_p_incorrect"])
-                    low, high = accuracy_range(maps[row["label_type"]][resp["validation_result"]], max(p, 1 - p),
-                                               args.tolerance)
-                    served_acc = float(resp["validation_estimated_accuracy"])
-                    off = max(low - served_acc, served_acc - high, 0)
-                elif maps:
-                    off = 0   # the verdict crossed 0.5: the probability check below judges that
-                if in_smoke and not off <= args.accuracy_tolerance:
-                    problems.append(f"validation_estimated_accuracy off by {acc_diff:.4f} from expected_accuracy "
-                                    f"(stale map or stale expected rows)")
             if (in_smoke and not diff <= args.tolerance) or problems:   # a NaN fails
                 failures += 1
                 rec["verdict"] = "FAIL"
@@ -337,8 +321,8 @@ def main():
 
     smoke = [r for r in results if r["in_smoke_set"]]
     diffs = [float(r["abs_diff"]) for r in smoke if r["abs_diff"]]
-    print(f"\n{len(smoke)} smoke-set rows of {len(results)}: {failures} failed (p over {args.tolerance}, accuracy over "
-          f"{args.accuracy_tolerance}, or a response the website could not use), {errors} errors"
+    print(f"\n{len(smoke)} smoke-set rows of {len(results)}: {failures} failed (p over {args.tolerance}, a wrong revision or "
+          f"map, or a response the website could not use), {errors} errors"
           + (f", max |diff| {max(diffs):.4f}" if diffs else ""))
     if first_source and first_source != "cache":
         print(f"WARNING: image_source was {first_source!r}, not 'cache': the sample pano is not in the cache under "
