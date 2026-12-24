@@ -95,6 +95,8 @@ DOWNLOAD_BUDGET = 45
 # How far, in gray levels, a repeat of the panorama's first columns may be from them. 14 old panoramas (2026-12): 0.05 to
 # 0.82, against 8 or more for any other columns.
 MAX_REPEAT_DIFFERENCE = 2
+# How many black rows of its own such a panorama may end in for the repeat to be found.
+MAX_DARK_ROWS = 64
 
 
 class TileUnavailable(Exception):
@@ -211,12 +213,22 @@ def image_problem(image, recorded_size=None, max_width=None):
     return None
 
 
+def jpeg_is_whole(data):
+    """Whether a JPEG file's bytes hold its end marker, FF D9. Only looked for after the header, where a thumbnail has
+    one of its own; the picture's data can't contain it, and other bytes may follow it."""
+    at = 2
+    while data[at:at + 1] == b"\xff" and data[at + 1:at + 2] != b"\xda":  # the header's segments, up to the picture
+        at += 2 + int.from_bytes(data[at + 2:at + 4], "big")
+    return data.find(b"\xff\xd9", at) >= 0
+
+
 def read_store_file(path):
     """(image, problem) for a path in the pano store, laid out <store>/<city>/<id[:2]>/<id>.jpg: (array, None),
     (None, None) if there is no such file, or (None, problem) if that can't be told now: the file doesn't decode or was
     cut short, or the store has dropped off (an I/O error, or an empty folder where it is mounted)."""
     try:
-        os.stat(path)
+        with open(path, "rb") as f:
+            data = f.read()
     except FileNotFoundError:
         store = os.path.dirname(os.path.dirname(os.path.dirname(path)))
         try:
@@ -226,16 +238,9 @@ def read_store_file(path):
         return None, f"the pano store {store} is empty or missing" if gone else None
     except OSError as e:
         return None, f"{type(e).__name__}: {e}"
-    try:
-        with open(path, "rb") as f:
-            start = f.read(2)
-            f.seek(max(0, os.path.getsize(path) - 65536))
-            end = f.read()
-    except OSError as e:
-        return None, f"{type(e).__name__}: {e}"
-    if start == b"\xff\xd8" and b"\xff\xd9" not in end:
+    if data[:2] == b"\xff\xd8" and not jpeg_is_whole(data):
         return None, "cut short: no JPEG end marker"  # OpenCV would decode it, with gray for the missing part
-    image = cv2.imread(path)
+    image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR) if data else None
     return image, "unreadable" if image is None else None
 
 
@@ -264,10 +269,14 @@ class Panorama:
 
         # Attempt to read a cached image. If there is none, or it isn't the whole panorama, download directly.
         if cached_image_path is not None:
-            cached, problem = read_store_file(cached_image_path)
-            unreadable = problem is not None
-            if cached is not None:
-                problem = image_problem(cached, recorded_size, max_width=MAX_STORE_WIDTH)
+            try:
+                cached, problem = read_store_file(cached_image_path)
+                unreadable = problem is not None
+                if cached is not None:
+                    problem = image_problem(cached, recorded_size, max_width=MAX_STORE_WIDTH)
+            except Exception as e:  # as for a download, below
+                logger.exception("Check of the store file for panorama %s failed", pano_id)
+                cached, problem, unreadable = None, type(e).__name__, True
             if problem is not None:
                 logger.warning("Bad store file for panorama %s: %s (%s); trying Google", pano_id, problem,
                                cached_image_path)
@@ -375,12 +384,14 @@ class Panorama:
         right, bottom = (int(np.flatnonzero(filled.any(axis=axis))[-1]) + 1 for axis in (0, 1))
         width = min(max(right, 2 * bottom), canvas.shape[1])
         # On the right the padding is not black when the panorama ends inside a tile: Google repeats the panorama's
-        # first columns there (a 3328 px one comes as 3584 px).
-        extra = width - 2 * bottom
-        if 0 < extra < TILE_SIZE:
-            repeat = cv2.absdiff(canvas[:bottom, 2 * bottom:width], canvas[:bottom, :extra]).mean()
-            if repeat < MAX_REPEAT_DIFFERENCE:
-                width = 2 * bottom
+        # first columns there (a 3328 px one comes as 3584 px). The repeat starts at 2 * bottom, or a little further
+        # right if the panorama's own last rows are black.
+        def difference(start):
+            return cv2.absdiff(canvas[:bottom, start:width], canvas[:bottom, :width - start]).mean()
+        starts = range(max(2 * bottom, width - TILE_SIZE + 2), min(2 * bottom + 2 * MAX_DARK_ROWS + 1, width), 2)
+        start = min(starts, key=difference, default=None)
+        if start is not None and difference(start) < MAX_REPEAT_DIFFERENCE:
+            width = start
         return cv2.cvtColor(canvas[:width // 2, :width], cv2.COLOR_RGB2BGR)
 
     def get_equi(self):

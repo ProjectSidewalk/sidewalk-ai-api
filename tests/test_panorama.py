@@ -172,6 +172,7 @@ def test_a_full_width_store_file_with_a_step_at_its_seam_is_used(google, store, 
         assert seam_step(image) > pano_module.MAX_SEAM_STEP
         assert Panorama("p", store(image)).image_source == "cache"
     assert Panorama("p", store(PADDED)).failure == "missing"   # black at its right edge
+    assert Panorama("p", store(np.fliplr(PADDED))).failure == "missing"   # and at its left
 
 
 def test_a_narrower_store_file_with_a_step_at_its_seam_is_not_used(google, store):
@@ -190,6 +191,23 @@ def test_a_store_file_cut_short_is_never_used(google, tmp_path, share):
     assert Panorama("p", str(path)).image_source == "download"
 
 
+def test_the_jpeg_end_marker_is_told_from_other_bytes(google, tmp_path):
+    """A thumbnail in the header has a marker of its own, and anything may follow the real one."""
+    path = tmp_path / "pano.jpg"
+    body = cv2.imencode(".jpg", FULL)[1].tobytes()
+    header = b"\xff\xe1\x00\x0cExif\x00\x00\xff\xd8\xff\xd9"
+    path.write_bytes(body[:2] + header + body[2:40000])
+    assert Panorama("p", str(path)).failure == "unavailable"
+    path.write_bytes(body[:2] + header + body[2:] + bytes(70000))
+    assert Panorama("p", str(path)).image_source == "cache"
+
+
+def test_an_unexpected_error_on_a_store_file_is_retryable(google, store, monkeypatch, caplog):
+    monkeypatch.setattr(pano_module, "seam_step", lambda *a: 1 / 0)
+    assert Panorama("p", store(FULL)).failure == "unavailable"
+    assert "ZeroDivisionError" in caplog.text
+
+
 def test_a_tiny_store_file_is_not_used(google, store):
     assert Panorama("p", store(np.full((1, 2, 3), 90, dtype=np.uint8))).failure == "missing"
 
@@ -204,12 +222,10 @@ def test_the_recorded_size_is_checked_on_the_store_file(google, store, monkeypat
 
 @pytest.mark.parametrize("error", [OSError(5, "Input/output error"), OSError(116, "Stale file handle")])
 def test_a_store_error_is_not_a_missing_file(google, monkeypatch, error):
-    def stat(path, *args, **kwargs):
+    def fail(*args, **kwargs):
         raise error
-    monkeypatch.setattr(pano_module.os, "stat", stat)
-    pano = Panorama("p", "/store/city/ab/abc.jpg")
-    monkeypatch.undo()
-    assert pano.failure == "unavailable"
+    monkeypatch.setattr(pano_module, "open", fail, raising=False)
+    assert Panorama("p", "/store/city/ab/abc.jpg").failure == "unavailable"
 
 
 def test_a_store_that_dropped_off_is_not_a_missing_panorama(google, tmp_path):
@@ -253,9 +269,11 @@ def test_a_black_floor_stays_part_of_the_panorama(google, floor):
     assert np.array_equal(Panorama("p").panorama_image[:floor], whole[:floor, :, ::-1])
 
 
-def test_an_old_panorama_is_the_exact_frame_at_zoom_3(google):
+@pytest.mark.parametrize("dark_rows", [0, 1, 20])
+def test_an_old_panorama_is_the_exact_frame_at_zoom_3(google, dark_rows):
     """Google fills the rest of its last tiles with the panorama's first 256 columns, which are not part of it."""
     whole = whole_pano(3328)
+    whole[1664 - dark_rows:] = 0
     google(whole, zoom=3)
     pano = Panorama("p", recorded_size=(3328, 1664))
     assert pano.image_source == "download"
