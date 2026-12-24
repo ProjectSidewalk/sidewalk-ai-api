@@ -18,8 +18,9 @@ MAPS = {t: json.load(open(os.path.join(REPO_ROOT, "accuracy_mappings", f"{t}.jso
 
 
 def good_response(label_type="curbramp", score=0.99995, result="correct", map_score=None):
-    """A sound response. ``map_score`` defaults to ``score``, which is sound below about 1 - 1e-7."""
-    map_score = score if map_score is None else map_score
+    """A sound response. ``map_score`` defaults to ``score``, or to 1.0 where the float32 softmax saturates."""
+    if map_score is None:
+        map_score = 1.0 if 1 - score <= 2**-24 else score
     resp = {"label_type": label_type, "api_version": "1.2.0", "image_source": "cache", "tilt_applied": False,
             "coord_frame": "level", "validation_result": result, "validation_score": score,
             "validation_map_score": map_score,
