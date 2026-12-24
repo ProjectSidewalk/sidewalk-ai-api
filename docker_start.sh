@@ -1,3 +1,4 @@
+#!/bin/bash
 # The password the Sidewalk websites send lives in ~/.sidewalk-ai-api.env (one line: export SIDEWALK_AI_API_KEY=...),
 # readable only by you, and is loaded here so nobody has to remember it at deploy time. Refuse to start without it.
 # The port is bound to 127.0.0.1 so the only way in is through the https proxy on this machine.

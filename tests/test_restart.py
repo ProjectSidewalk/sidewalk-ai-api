@@ -39,15 +39,15 @@ echo "systemctl $*" >> "$LOG"
 [ -n "$TIMED" ] || echo "untimed systemctl $*" >> "$LOG"
 [ "$XDG_RUNTIME_DIR" = "$RUN" ] && [ -z "$BUS_DOWN" ] || { echo "Failed to connect to bus" >&2; exit 1; }
 case "$*" in *"start docker"*) [ -n "$DOCKER_LATE$DOCKER_BROKEN" ] || touch "$TMP/docker_up" ;; esac""",
-    "sleep": '[ -z "$DOCKER_LATE" ] || touch "$TMP/docker_up"',
+    "sleep": 'echo "sleep $*" >> "$TMP/waits"\n[ -z "$DOCKER_LATE" ] || touch "$TMP/docker_up"',
     "curl": """
-case "$*" in *--max-time*) ;; *) echo "untimed curl $*" >> "$LOG" ;; esac
+case "$*" in *"--max-time 30 "*) ;; *) echo "untimed curl $*" >> "$LOG" ;; esac
 for option in "-s" "-o /dev/null" "-w %{http_code}"; do
   case " $* " in *" $option "*) ;; *) echo "curl was not given $option" >&2; exit 2 ;; esac
 done
 case "$*" in *" http://127.0.0.1:60654/health") printf %s "$HTTP" ;; *) printf 000 ;; esac""",
     "ls": '[ -n "$TIMED" ] || echo "untimed ls $*" >> "$LOG"\nexec /bin/ls "$@"',
-    "timeout": 'shift; TIMED=1 exec "$@"',
+    "timeout": 'echo "timeout $*" >> "$TMP/waits"\nshift; TIMED=1 exec "$@"',
     "flock": '[ "$*" = "-n 9" ] || exit 1\n'
              f'exec {shlex.quote(sys.executable)} -ISc "import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)"'
              ' 2>/dev/null',
@@ -73,6 +73,7 @@ def run(tmp_path):
                     "LOG": tmp_path / "log"}
         (tmp_path / "settings").write_text("".join(f"{k}={shlex.quote(str(v))}\n" for k, v in settings.items()))
         (tmp_path / "log").write_text("")
+        (tmp_path / "waits").write_text("")
         text = open(os.path.join(ROOT, script)).read()
         old, new = {"docker_watch.sh": ("/run/user/", f"{tmp_path}/run/"),
                     "docker_start.sh": ("/m-makeabilitylab/makeabilitylab/sidewalk_panos/Panoramas", str(store))}[script]
@@ -82,12 +83,10 @@ def run(tmp_path):
         env = {"HOME": str(tmp_path), "PATH": path}
         if script == "docker_start.sh":
             env["SIDEWALK_AI_API_KEY"] = "k"
-        # Cron runs the watch script itself, so it must be executable. docker_start.sh has no #! line; a shell runs it.
-        command = [str(tmp_path / script), *args]
-        if script == "docker_start.sh":
-            command.insert(0, "/bin/bash")
-        r = subprocess.run(command, env=env, capture_output=True, text=True)
+        # Run directly, as cron and the README do, so a script must be executable and name its shell.
+        r = subprocess.run([str(tmp_path / script), *args], env=env, capture_output=True, text=True)
         run.calls = (tmp_path / "log").read_text().splitlines()
+        run.waits = (tmp_path / "waits").read_text().splitlines()   # each time limit and sleep, in order
         if script == "docker_watch.sh":
             assert [c for c in run.calls if c.startswith("untimed")] == []
         return r, [c for c in run.calls if c.split()[1] in ("start", "restart", "stop", "rm", "run")
@@ -96,9 +95,10 @@ def run(tmp_path):
     return run
 
 
-def test_watch_names_bash():
-    """It uses {1..12}, which the server's sh doesn't know. On macOS, where sh is bash, the other tests can't tell."""
-    with open(os.path.join(ROOT, "docker_watch.sh")) as f:
+@pytest.mark.parametrize("script", ["docker_watch.sh", "docker_start.sh"])
+def test_scripts_name_bash(script):
+    """They use {1..12} and `source`, which plain sh may not have. Where sh is bash, the other tests can't tell."""
+    with open(os.path.join(ROOT, script)) as f:
         assert f.readline() == "#!/bin/bash\n"
 
 
@@ -197,6 +197,21 @@ def test_watch_starts_docker_first(run, late):
     assert [c for c in run.calls if c.startswith("systemctl")] == [
         "systemctl --user daemon-reload", "systemctl --user reset-failed docker.service",
         "systemctl --user start docker.service"]
+
+
+def test_watch_limits_every_wait(run):
+    (run.tmp / "docker_up").unlink()
+    run(DOCKER_BROKEN="1")
+    check = "timeout 20 docker info"
+    assert run.waits == [check, "timeout 30 systemctl --user daemon-reload",
+                         "timeout 30 systemctl --user reset-failed docker.service",
+                         "timeout 90 systemctl --user start docker.service"] + [check, "sleep 5"] * 12 + [check]
+    (run.tmp / "docker_up").touch()
+    for settings, last in (({"STATE": "exited"}, START), ({"HTTP": "503"}, RESTART)):
+        run(**settings)
+        assert [w.split(" -f ")[0] for w in run.waits] == [
+            check, *["timeout 30 docker container inspect"] * 2, f"timeout 20 ls {run.tmp}/store/",
+            "timeout 30 docker container inspect", f"timeout 120 {last}"]
 
 
 def test_watch_says_what_it_cannot_fix(run):
