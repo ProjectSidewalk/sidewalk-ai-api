@@ -1,34 +1,39 @@
 {
   "file": "parity_expected.csv",
-  "source": "ProjectSidewalk/sidewalk-validator-ai docs/serving-parity-2026-10/expected_process.csv at 073e755 (analysis/serving_parity.py expected), expected_accuracy and validator_revision columns added here",
+  "source": "sidewalk-validator-ai 91d26896a2ba5f8227299c14f57cea29784dd626 analysis/serving_parity.py train-worker, then this repo's regression/build_expected.py",
   "generated_on": {
-    "date": "2026-10-21",
-    "machine": "arm64",
-    "platform": "Darwin arm64 (macOS 15.5)",
-    "cpu": "Apple M1 Max",
-    "cpu_flags": "NEON; no SSE/AVX. opencv's INTER_CUBIC resize is not bit-identical across CPU ISAs (arm64 vs x86_64 differ by one level on 2.5-4.2% of crop values, up to 0.05 in p), so these values are only exact on arm64.",
-    "device": "cpu",
-    "opencv": "4.12.0.88",
-    "pillow": "11.3.0 (training side) / 12.3.0 (API side); q95 WebP bytes identical on both",
-    "torch": "2.7.1 (training side) / 2.14.1 (API side)",
-    "transformers": "4.55.0 / 5.20.0",
-    "sidewalk_ai_api_head": "174a1698d8c52bae1749c230162440b4da279da9 (crop code; values reproduced within 3e-6 by this branch at c6bf89d on arm64)",
+    "date": "2026-12-24",
+    "machine": "x86_64",
+    "cpu": "Intel(R) Xeon(R) Gold 6330 CPU @ 2.00GHz",
+    "device": "cuda",
+    "versions": {
+      "python": "3.10.21",
+      "machine": "Linux x86_64",
+      "numpy": "2.2.6",
+      "cv2": "4.12.0",
+      "PIL": "11.3.0",
+      "torch": "2.7.1+cu126",
+      "torchvision": "0.22.1+cu126",
+      "transformers": "4.55.0",
+      "sidewalk_panorama_tools": "1.0.0",
+      "libwebp": "1.5.0"
+    },
     "panorama_sha256": "3a85e22b22b994986560f45e923c6ad42ec3e62e95a0131da278dc0b69b69706",
     "depth_checkpoint_sha256": "4dad67a7cc10b462bca48e6b8569c762b8eb3c1adada170a3851a6d3ba37bb3e"
   },
   "validator_revisions": {
-    "crosswalk": "b7936e5bd17a4b96db301f954e5d3a5fe9eaf361",
-    "curbramp": "969ad5a33079db7885c9e9a4eb5cd0f39d8fe57a",
-    "obstacle": "8f0fe8fc48748fac35098e74c1848d015126deef",
-    "surfaceproblem": "0e1439daa5667c8a81f63e75f835bd51221df4c2",
-    "nocurbramp": "9f3f3bb2f40864a468fb65e43644ee5ba54e3e19"
+    "crosswalk": "b8498b82ebeb6a4b69bfa1c2a1193a868fc97810",
+    "curbramp": "6791a64185caa5e99c8b65a9bd5f05a73961d919",
+    "obstacle": "64b082c06cb7bef1943e35d707381e777793ad98",
+    "surfaceproblem": "b5497b7111e5216b97697fda410d3f62d933a748",
+    "nocurbramp": "ca7167d9ae145e10db9eaef64b425f2abad40d8a"
   },
   "accuracy_mappings_sha256": {
-    "crosswalk": "139fbc9837c804545f4311aa2a4582f75ae9117d518c740fe36848ed9f637aa8",
-    "curbramp": "3a95411373532de96ee7169b9a1706d7e7ee1add61961bfff6ad9163f1c9d43d",
-    "obstacle": "5aecb0cc3b9949a9efba2359226047390329ac457631b246634cfeaa02218369",
-    "surfaceproblem": "568f15cd8676b048fef3b207559cbc4008ddfb9b70b04ce26086192092b3f033",
-    "nocurbramp": "0047d0790000bc86aee008d9af223d4c1d010cfe48db2050f091305d70c030b1"
+    "crosswalk": "8375e72eaffca87a2b7479c42b29e08df45fec020fa6688e1424447197e5febb",
+    "curbramp": "e097f568a71aae6be073629843031028c6d39b9342c396b4ab81827af0ca2ece",
+    "obstacle": "b76b567a9d83b8ba03478403e53c9f64556fa86f455d703288756a2fa9e1644f",
+    "surfaceproblem": "fa4eeec29dbcd164b1d08b43dcb877ef9b86ae19822f9b7bcf8971412742c49e",
+    "nocurbramp": "8dc1f8309df13041bb6e027b720d41a2e0baa9491fb4e123c5e45c584dafbf26"
   },
-  "regenerate": "On the server's own ISA (x86_64, makelab2 or klone): check out sidewalk-validator-ai, run `python analysis/serving_parity.py expected --api-dir <this checkout>` with the pinned revisions, fill expected_accuracy from this checkout's accuracy_mappings/ (regression/parity_smoke.py lookup_accuracy) and validator_revision from model_map.py, then rewrite this file's generated_on block from that machine."
+  "regenerate": "regression/build_expected.py (its docstring has the steps), on x86_64 with an NVIDIA GPU"
 }

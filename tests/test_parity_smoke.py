@@ -1,6 +1,7 @@
 """regression/parity_smoke.py's checks, without a server: the response parser, the lookup, the preflight."""
 
 import csv
+import hashlib
 import importlib
 import json
 import os
@@ -118,13 +119,34 @@ def test_isa_preflight(monkeypatch, capsys):
     assert "no generated_on block" in capsys.readouterr().out
 
 
-def test_committed_rows_and_sidecar_are_consistent():
-    """The committed CSV, its sidecar and the current model map: the sidecar names the CSV's revisions and arch."""
+def test_accuracy_range_covers_the_maps_steps_within_the_tolerance():
+    m = {"0.5": 0.4, "0.99": 0.7, "0.999999": 0.8, "1.0": 0.95}
+    assert ps.accuracy_range(m, 1.0, 0.005) == (0.7, 0.95)
+    assert ps.accuracy_range(m, 0.8, 0.01) == (0.4, 0.4)
+
+
+def test_committed_rows_are_for_the_served_models_and_maps():
+    """The parity file can't lag a model change again (issue #23): the committed rows and their sidecar are for exactly
+    the validator revisions model_map.py pins and the accuracy maps in accuracy_mappings/, from a machine like the server. When
+    this fails after a model or map change, run regression/build_expected.py."""
     path = os.path.join(REPO_ROOT, "regression", "parity_expected.csv")
-    rows = list(csv.DictReader(open(path, newline="")))
+    with open(path, newline="") as f:
+        rows = list(csv.DictReader(f))
     prov = ps.provenance_for(path)
-    assert prov["generated_on"]["machine"] == "arm64" and prov["validator_revisions"]
+    pinned = {t: m["revision"] for t, m in ps.MODEL_MAP["validator_models"].items()}
+    assert (prov["generated_on"]["machine"], prov["generated_on"]["device"]) == ("x86_64", "cuda")
+    assert prov["validator_revisions"] == pinned
+    assert {r["label_type"] for r in rows} == set(pinned)
+    maps = {}
+    for t in pinned:
+        with open(os.path.join(ps.DEFAULT_MAPS_DIR, f"{t}.json"), "rb") as f:
+            body = f.read()
+        assert hashlib.sha256(body).hexdigest() == prov["accuracy_mappings_sha256"][t], t
+        maps[t] = json.loads(body)
     for r in rows:
-        assert r["validator_revision"] == prov["validator_revisions"][r["label_type"]]
-        assert r["expected_validation_result"] in ("correct", "incorrect") and 0 <= float(r["expected_accuracy"]) <= 1
+        assert r["validator_revision"] == pinned[r["label_type"]]
+        verdict, p = r["expected_validation_result"], float(r["expected_p_incorrect"])
+        assert verdict == ("incorrect" if p >= 0.5 else "correct")
+        confidence = p if verdict == "incorrect" else 1 - p
+        assert float(r["expected_accuracy"]) == ps.lookup_accuracy(maps[r["label_type"]][verdict], confidence)
     assert ps.normalized_arch("arm64") == ps.normalized_arch("aarch64") != ps.normalized_arch("AMD64")

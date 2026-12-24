@@ -5,13 +5,13 @@ sidewalk-validator-ai's train/serve parity check (its docs/serving-parity-2026-1
 panorama (sidewalk-panorama-tools samples/sample_pano.jpg) at ten points and four poses, and wrote the validators'
 p(incorrect) for every case to parity_expected.csv here (a copy of its docs/serving-parity-2026-10/expected_process.csv).
 This script sends those rows to a running instance and requires |p(incorrect) - expected_p_incorrect| <= --tolerance
-for every row with in_smoke_set true (the rows whose centre depth is at least 5 mm from a crop-size boundary; the
-others can legitimately differ by a pixel of crop, which moves p by up to 0.19, and are reported but never fail).
+for every row with in_smoke_set true. The others are reported but never fail: on them p moves with changes any correct
+server may show, such as another GPU model's rounding (regression/build_expected.py, `spread`).
 Every response is also parsed whole, the way the website's AiService parses it: a missing or mistyped field, a
 training date not in MM-dd-yyyy, an image_source outside the website's enum or a revision that is not a commit fails
 the row (the website would log and cast no vote). The served validation_estimated_accuracy must equal this checkout's
 accuracy_mappings/<type>.json at the served confidence (so an image built from other maps fails) and be within
---accuracy-tolerance of the CSV's expected_accuracy (so a stale map or stale expected rows fail).
+--accuracy-tolerance of what the map gives within --tolerance of the expected confidence.
 
 One-time setup on the server: put the sample panorama in the pano cache the instance mounts, under a city named
 `parity`, so the instance reads it like any cached pano:
@@ -31,21 +31,20 @@ preflight below compares the sidecar with the CPU of the machine running this sc
 that renders the crops.
 
 The expected values are for the validator revisions and maps the CSV was generated with: parity_expected.provenance.json
-beside it says which revisions, which maps, and on what machine and package versions (and how to regenerate). After
-a model-map change, regenerate the rows (sidewalk-validator-ai `analysis/serving_parity.py expected` against this
-repo's model_map.py, then expected_accuracy from this checkout's maps and validator_revision from model_map.py),
-copy them here and rewrite the sidecar, or every row fails for the right reason. p(incorrect) is `validation_score`
+beside it says which revisions, which maps, and on what machine and package versions. After a model-map change,
+regenerate both with regression/build_expected.py (its docstring has the steps); the unit tests fail until then.
+p(incorrect) is `validation_score`
 when `validation_result` is `incorrect`, else 1 - `validation_score`.
 
 Before any request, two preflight checks can stop the run (exit 2): the CSV's validator_revision column must equal
-the revision model_map.py pins for every label type (a stale CSV fails with one line instead of 105), and the
+the revision model_map.py pins for every label type (a stale CSV fails with one line instead of 150), and the
 sidecar parity_expected.provenance.json must say the rows were generated on this machine's CPU ISA, because opencv's
 INTER_CUBIC resize is not bit-identical between arm64 and x86_64 (one level on 2.5-4.2% of crop values, up to 0.05 in
-p; 12 of 105 smoke rows over 0.01 in one x86 run). `--allow-other-arch` downgrades that to a warning.
+p). `--allow-other-arch` downgrades that to a warning.
 
-Know what the rows can and cannot tell: 55 of the 105 smoke-set rows are saturated (expected p(incorrect) below 0.01
-or above 0.99), where a wrong crop or a wrong model still lands within 0.01 of the expected value; those rows are
-carried by the revision, accuracy and whole-response checks, and the other 50 by the probability check.
+Know what the rows can and cannot tell: nearly all judged rows are saturated (expected p(incorrect) below 0.01 or above
+0.99), so they catch a wrong place, crop size, model or map, not a small loss of quality. The rows that are not judged
+are the sensitive ones; if many of them are far off, compare with production (regression/compare.py).
 
 Exit status: 0 when every smoke-set row is within tolerance, every response parses, and no request errored;
 1 otherwise; 2 when a preflight check fails.
@@ -131,7 +130,7 @@ def preflight(rows, prov, allow_other_arch):
         print("WARNING: generated_on.machine is empty; cannot tell whether the rows match this machine's ISA")
     elif gen_arch != here:
         msg = (f"expected values were generated on {gen_arch}; this machine is {here}. opencv's INTER_CUBIC resize "
-               f"differs across CPU ISAs (up to 0.05 in p, 12 of 105 smoke rows over 0.01 in one x86 run), so "
+               f"differs across CPU ISAs (up to 0.05 in p), so "
                f"these rows cannot judge an {here} server: regenerate them on the server's ISA "
                f"(provenance 'regenerate' field)")
         if allow_other_arch:
@@ -157,6 +156,15 @@ def lookup_accuracy(class_map, confidence):
         if float(threshold) <= confidence:
             accuracy = acc
     return accuracy
+
+
+def accuracy_range(class_map, confidence, tolerance):
+    """(lowest, highest) accuracy the map gives for a confidence within `tolerance` of `confidence`. Near 1 the map's
+    steps are 1e-6 apart and up to 0.4 high, so a harmless last-digit difference in p can cross several of them."""
+    low, high = confidence - tolerance, confidence + tolerance
+    inside = [acc for threshold, acc in class_map.items() if low <= float(threshold) <= high]
+    values = inside + [lookup_accuracy(class_map, low)]
+    return min(values), max(values)
 
 
 def check_response(resp, label_type, maps=None):
@@ -245,8 +253,8 @@ def main():
     ap.add_argument("--panorama-id", default="parityPano01")
     ap.add_argument("--timeout", type=float, default=120)
     ap.add_argument("--accuracy-tolerance", type=float, default=0.02,
-                    help="max |validation_estimated_accuracy - expected_accuracy| on smoke-set rows (default 0.02: "
-                         "a 0.01 shift in p can cross one grid step of the map, a stale map moves it far more)")
+                    help="how far the served accuracy may lie outside what the map gives within --tolerance of the "
+                         "expected confidence, on smoke-set rows (default 0.02)")
     ap.add_argument("--maps-dir", default=DEFAULT_MAPS_DIR,
                     help="this checkout's accuracy_mappings/, which the instance must reproduce exactly at the served "
                          "confidence (default: next to this script's repo; '' to skip)")
@@ -297,7 +305,16 @@ def main():
                 acc_diff = abs(float(resp["validation_estimated_accuracy"]) - float(row["expected_accuracy"]))
                 rec.update(served_accuracy=f"{resp['validation_estimated_accuracy']:.4f}", accuracy_diff=f"{acc_diff:.4f}")
                 acc_text = f" accuracy {float(row['expected_accuracy']):.4f} served {resp['validation_estimated_accuracy']:.4f}"
-                if in_smoke and not acc_diff <= args.accuracy_tolerance:
+                off = acc_diff
+                if maps and resp["validation_result"] == row["expected_validation_result"]:
+                    p = float(row["expected_p_incorrect"])
+                    low, high = accuracy_range(maps[row["label_type"]][resp["validation_result"]], max(p, 1 - p),
+                                               args.tolerance)
+                    served_acc = float(resp["validation_estimated_accuracy"])
+                    off = max(low - served_acc, served_acc - high, 0)
+                elif maps:
+                    off = 0   # the verdict crossed 0.5: the probability check below judges that
+                if in_smoke and not off <= args.accuracy_tolerance:
                     problems.append(f"validation_estimated_accuracy off by {acc_diff:.4f} from expected_accuracy "
                                     f"(stale map or stale expected rows)")
             if (in_smoke and not diff <= args.tolerance) or problems:   # a NaN fails
