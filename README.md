@@ -127,8 +127,9 @@ Last checked against the server 2026-10-26. Nothing here is secret; the key neve
      to change it, change both at the same time. Get it from the current deployer in person, never by chat or ticket.
   7. Run `./docker_build.sh && ./docker_start.sh`, wait for the models to load, and check that
      `curl http://127.0.0.1:60654/health` says `"status": "ok"`. Only then `crontab -e` and add the line from
-     the top of `docker_watch.sh`, with your clone's path. If `/health` says `pano store missing` while the folder is
-     there, the container can't list the folder: fix that first, or the watch will restart production once an hour.
+     the top of `docker_watch.sh`, with your clone's path (until then, `./docker_start.sh` warns that it is missing).
+     If `/health` says `pano store missing` while the folder is there, the container can't list the folder: fix that
+     first, or the watch will restart production once an hour.
 - **After a reboot.** Docker tries to start the container once, when its daemon starts, and doesn't try again if the
   GPU driver or the panorama folder wasn't there yet. `docker_watch.sh`, run every 5 minutes by cron, starts Docker and
   the container when they are down, waits while the panorama folder is missing, and restarts a container that
@@ -136,8 +137,12 @@ Last checked against the server 2026-10-26. Nothing here is secret; the key neve
   waits). It can't help if lingering is off (step 4), and says so. Its messages:
   `journalctl -t sidewalk-ai-api-watch`. To check from anywhere:
   `curl https://sidewalk-ai-api.cs.washington.edu/health`. **To keep production down on purpose**, run
-  `docker update --restart=no sidewalk-ai-api` before `docker stop`; `./docker_start.sh` undoes that.
+  `docker update --restart=no sidewalk-ai-api` before `docker stop`; `./docker_start.sh` undoes that. With any restart
+  setting but `unless-stopped`, the watch leaves the container alone and says nothing, even when it is down.
   While the panorama folder is missing, `./docker_start.sh` refuses too, on purpose: the API stays down until it is back.
+- **After a system update**, check that `crontab -l` still has the `docker_watch.sh` line and that
+  `loginctl show-user $(id -un) -p Linger` says `yes`. If the cron line is gone, the watch no longer runs and nothing is
+  logged; only `./docker_start.sh` warns about it, at the next deploy.
 - **Handing production to another account.** The old account first removes its cron line, then its container
   (`docker rm -f sidewalk-ai-api`). Otherwise its watch keeps starting the old container and competes for the port.
 - **Testing a branch first.** In the dev clone, `./docker_build.sh dev && ./docker_start.sh dev` runs a second

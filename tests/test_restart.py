@@ -52,7 +52,9 @@ case "$*" in *" http://127.0.0.1:60654/health") printf %s "$HTTP" ;; *) printf 0
              f'exec {shlex.quote(sys.executable)} -ISc "import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)"'
              ' 2>/dev/null',
     "loginctl": '[ "$*" = "show-user $(id -un) -p Linger --value" ] || exit 1\necho "$LINGER"; [ -n "$LINGER" ]',
+    "crontab": '[ "$*" = -l ] && [ -n "$CRONTAB" ] || { echo "no crontab for you" >&2; exit 1; }\necho "$CRONTAB"',
 }
+CRON_LINE = "*/5 * * * * /m-make2/make2/sidewalk-ai-api/docker_watch.sh 2>&1 | logger -t sidewalk-ai-api-watch"
 
 
 @pytest.fixture
@@ -69,6 +71,7 @@ def run(tmp_path):
     def run(script="docker_watch.sh", *args, path=f"{bin_dir}:/usr/bin:/bin", store=store, **settings):
         """Runs a script, with this test's folders in place of the real ones. Returns the result and what it did."""
         settings = {"POLICY": "unless-stopped", "STATE": "running", "HTTP": "200", "STORE": store, "LINGER": "yes",
+                    "CRONTAB": f"# m h dom mon dow command\n{CRON_LINE}\n0 4 * * * /bin/true",
                     "STORE_VAR": "SIDEWALK_SCRAPES_DIR", **settings, "RUN": runtime, "TMP": tmp_path,
                     "LOG": tmp_path / "log"}
         (tmp_path / "settings").write_text("".join(f"{k}={shlex.quote(str(v))}\n" for k, v in settings.items()))
@@ -197,6 +200,7 @@ def test_watch_starts_docker_first(run, late):
     assert [c for c in run.calls if c.startswith("systemctl")] == [
         "systemctl --user daemon-reload", "systemctl --user reset-failed docker.service",
         "systemctl --user start docker.service"]
+    assert run.waits.count("sleep 5") == (1 if late else 0)   # no longer than Docker needs
 
 
 def test_watch_limits_every_wait(run):
@@ -261,11 +265,32 @@ def test_start_warns_when_a_reboot_would_end_it(run):
     assert r.returncode == 0 and r.stderr == "" and any(c.startswith("docker run") for c in acted)
     assert "lingering is off" in run("docker_start.sh", LINGER="no")[0].stderr
     assert "Could not tell" in run("docker_start.sh", LINGER="")[0].stderr
-    assert run("docker_start.sh", "dev", LINGER="no")[0].stderr == ""   # dev isn't meant to survive one
+    assert run("docker_start.sh", "dev", LINGER="no", CRONTAB="")[0].stderr == ""   # dev isn't meant to survive one
+
+
+@pytest.mark.parametrize("crontab", ["", f"#{CRON_LINE}", f" \t# {CRON_LINE}", "0 4 * * * /bin/true", None])
+def test_start_warns_when_the_watch_has_no_cron_line(run, crontab):
+    settings = {"CRONTAB": crontab or ""}
+    if crontab is None:   # no crontab command at all: a PATH with only the stand-ins and what the script needs
+        (run.bin / "crontab").unlink()
+        for command in ("id", "head", "grep"):
+            (run.bin / command).symlink_to(shutil.which(command))
+        settings["path"] = str(run.bin)
+    r, acted = run("docker_start.sh", **settings)
+    assert r.returncode == 0 and acted[-1].startswith("docker run")   # it only warns
+    assert r.stderr.startswith("WARNING: No cron line for docker_watch.sh") and r.stderr.count("\n") == 1
+
+
+def test_start_accepts_the_cron_line_the_watch_script_gives(run):
+    with open(os.path.join(ROOT, "docker_watch.sh")) as f:
+        assert f"#   {CRON_LINE}\n" in f
+    for line in (CRON_LINE, f"  {CRON_LINE}"):
+        r, _ = run("docker_start.sh", CRONTAB=line)
+        assert (r.returncode, r.stdout, r.stderr) == (0, "", "")
 
 
 def test_start_fails_when_docker_run_does(run):
-    r, _ = run("docker_start.sh", RUN_EXIT="1", LINGER="no")
+    r, _ = run("docker_start.sh", RUN_EXIT="1", LINGER="no", CRONTAB="")
     assert r.returncode == 1 and r.stderr == ""
 
 

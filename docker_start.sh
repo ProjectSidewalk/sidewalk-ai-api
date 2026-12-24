@@ -47,4 +47,9 @@ if [ -z "$1" ]; then
     *)   echo "WARNING: Could not tell whether lingering is on for $(id -un); without it production will not" \
               "survive a reboot. Check with: loginctl show-user $(id -un) -p Linger" >&2 ;;
   esac
+  # If the watch's cron line is gone, nothing else says so: the watch only reports when cron runs it.
+  crontab -l 2>/dev/null | grep -q '^[[:space:]]*[^#[:space:]].*/docker_watch\.sh' ||
+    echo "WARNING: No cron line for docker_watch.sh found for $(id -un), so nothing brings production back if it" \
+         "doesn't start after a reboot. Once /health says ok, add the line at the top of docker_watch.sh" \
+         "with 'crontab -e'." >&2
 fi
