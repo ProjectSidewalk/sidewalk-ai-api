@@ -2,11 +2,13 @@
 
 import csv
 import importlib
+import io
 import json
 import os
 import shutil
 import struct
 import sys
+import urllib.parse
 
 import pytest
 
@@ -180,10 +182,33 @@ def test_one_judged_row_off_fails_and_an_unjudged_one_does_not(smoke):
 
 
 def test_the_response_checks_count(smoke):
-    """A wrong revision fails the run although every probability is right; so do errors and a downloaded image."""
+    """A wrong revision or accuracy fails the run although every probability is right; so do errors and a downloaded
+    image."""
+    assert smoke(expected, lambda row, resp: {**resp, "validation_estimated_accuracy": 0.123})[0] == 1
     assert smoke(expected, lambda row, resp: {"error": "validation error"})[0] == 1
     assert smoke(expected, lambda row, resp: {**resp, "validator_revision": "0" * 40})[0] == 1
     assert smoke(expected, lambda row, resp: {**resp, "image_source": "download"})[0] == 1
+
+
+def test_a_request_carries_the_whole_row(monkeypatch):
+    """The committed pose, tilt and place reach /process; a pose that is unknown is left out, as the website does."""
+    sent = []
+
+    class Response(io.BytesIO):
+        status = 200
+
+    def urlopen(request, timeout):
+        sent.append((dict(urllib.parse.parse_qsl(request.data.decode())), request.headers))
+        return Response(b'{"a": 1}')
+    monkeypatch.setattr(ps.urllib.request, "urlopen", urlopen)
+    rows = {r["pose"]: r for r in committed_rows() if (r["point_id"], r["label_type"]) == ("P02", "obstacle")}
+    for pose, angles in (("level", {}), ("pitch3", {"camera_pitch": "3.0"}),
+                         ("pitch-5_roll1", {"camera_pitch": "-5.0", "camera_roll": "1.0"})):
+        assert ps.call("http://x/process", "k", rows[pose], "parity", "pano", 5) == (200, {"a": 1})
+        fields, headers = sent.pop()
+        assert fields == {"label_type": "obstacle", "panorama_id": "pano", "city": "parity", "x": "0.25", "y": "0.6",
+                          "tilt_beta": "0.95", **angles}
+        assert headers["Authorization"] == "Bearer k"
 
 
 def test_wrong_servers_fail(smoke):
@@ -254,7 +279,11 @@ def test_committed_rows_are_for_the_served_models_and_maps():
     with open(be.POINTS, newline="") as f:
         points = {r["point_id"]: (float(r["x_norm"]), float(r["y_norm"])) for r in csv.DictReader(f)}
     assert {r["point_id"]: (float(r["x"]), float(r["y"])) for r in rows} == points
-    assert len(rows) == len(points) * 3 * len(MAPS) == ROWS
+    text = lambda angle: "" if angle is None else str(angle)
+    cases = {(pid, pose, *map(text, angles), "0.95", t) for pid in points for t in MAPS
+             for pose, angles in be.POSES.items() if pose != "roll1_only"}
+    assert {(r["point_id"], r["pose"], r["camera_pitch"], r["camera_roll"], r["tilt_beta"], r["label_type"]) for r in rows} == cases
+    assert len(rows) == len(cases) == ROWS
     assert sum(r["in_smoke_set"] == "True" for r in rows) == JUDGED
     for r in rows:
         verdict, p = r["expected_validation_result"], expected(r)
@@ -320,6 +349,7 @@ def test_builder_writes_the_first_runs_rows(monkeypatch, tmp_path):
         ("--cpu", "Xeon=c", fake_run("cpu", p=0.299, versions={"torch": "2+cpu", "machine": "Linux x86_64"}))])
     assert [r["pose"] for r in rows[::len(MAPS)]] == ["level", "pitch3", "pitch-5_roll1"]
     for r in rows:
+        assert r["tilt_beta"] == "0.95"
         assert r["harmless_p_incorrect"] == "0.301 0.299 0.3005"      # the other runs in order, then the second round trip
         assert (r["expected_p_incorrect"], r["expected_confidence"], r["no_webp_p_incorrect"]) == ("0.3", "0.7", "0.4")
         assert (r["in_smoke_set"], r["crop_half_unrounded"]) == ("True", "200.500")
