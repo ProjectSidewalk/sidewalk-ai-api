@@ -1,6 +1,7 @@
 """Lets the tests import main.py on a machine with no GPU, no checkpoints, no transformers and no Depth-Anything-V2
 submodule: the models are only loaded by main.create_app() with no argument, and the tests pass stand-ins instead.
-huggingface_hub is a stand-in too (FakeHub), serving the hub's accuracy maps as recorded in tests/hub_accuracy_maps.json.
+The models folder is a stand-in too (model_folders): each pinned validator's folder with only its accuracy map in it, as
+recorded in tests/hub_accuracy_maps.json. huggingface_hub is one as well (FakeHub), for regression/check_hub_maps.py.
 
 Run from the repo root, in a venv with only the CPU packages (no model downloads, no network):
 
@@ -35,6 +36,7 @@ if REPO_ROOT not in sys.path:
 os.environ["HF_HUB_OFFLINE"] = "1"
 
 HUB_RECORD = os.path.join(REPO_ROOT, "tests", "hub_accuracy_maps.json")
+HUB_FILES = os.path.join(REPO_ROOT, "tests", "hub_model_files.json")
 
 
 def _hub_maps():
@@ -67,9 +69,39 @@ class FakeHub:
         path.write_bytes(self.maps[(repo_id, revision)])
         return str(path)
 
+    def get_paths_info(self, repo_id, paths, revision=None):
+        """The files' hashes as recorded in tests/hub_model_files.json. As on the hub, a small file (here the accuracy
+        map) comes without one."""
+        with open(HUB_FILES) as f:
+            files = json.load(f)["files"][repo_id][revision]
+        return [types.SimpleNamespace(path=p, lfs=None if p == "confidence_precision_map.json" else
+                                      types.SimpleNamespace(sha256=files[p])) for p in paths if p in files]
+
+
+class ModelFolders:
+    """A models folder (SIDEWALK_MODELS_DIR) that holds the recorded accuracy maps and no weights."""
+    def __init__(self, root):
+        self.root = root
+        for (repo, revision), data in _hub_maps().items():
+            self.put_map(repo.split("/")[1], revision, data)
+
+    def put_map(self, name, revision, data):
+        folder = self.root / name / revision
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "confidence_precision_map.json").write_bytes(data)
+
+
+@pytest.fixture(autouse=True)
+def model_folders(tmp_path_factory, monkeypatch):
+    folders = ModelFolders(tmp_path_factory.mktemp("models"))
+    monkeypatch.setenv("SIDEWALK_MODELS_DIR", str(folders.root))
+    monkeypatch.delenv("SIDEWALK_MODEL_STORE", raising=False)
+    return folders
+
 
 @pytest.fixture(autouse=True)
 def fake_hub(tmp_path_factory, monkeypatch):
     hub = FakeHub(tmp_path_factory.mktemp("hf_cache"))
-    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(hf_hub_download=hub.hf_hub_download))
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(
+        hf_hub_download=hub.hf_hub_download, HfApi=lambda: hub))
     return hub

@@ -2,6 +2,9 @@ import torch
 import sys
 import numpy as np
 
+from sidewalk_ai_api.model_map import MODEL_MAP
+from sidewalk_ai_api.model_store import model_folder
+
 sys.path.append('Depth-Anything-V2/metric_depth')
 from depth_anything_v2.dpt import DepthAnythingV2
 
@@ -30,7 +33,9 @@ class DepthAnythingPredictor:
 
         model_config = model_configs[self.encoder]
         self.model = DepthAnythingV2(**{**model_config, 'max_depth': self.max_depth})
-        self.model.load_state_dict(torch.load(f'checkpoints/depth_anything_v2_metric_{self.dataset}_{self.encoder}.pth', map_location=device))
+        # MODEL_MAP pins the one checkpoint the API serves; another encoder or dataset fails here on its file name.
+        checkpoint = model_folder(MODEL_MAP["depth_model"], "depth model") / f"depth_anything_v2_metric_{self.dataset}_{self.encoder}.pth"
+        self.model.load_state_dict(torch.load(checkpoint, map_location=device))
         self.model.to(device).eval()
 
     def predict_depth(self, image: np.ndarray) -> np.ndarray:

@@ -5,9 +5,9 @@ from PIL import Image
 from torch import nn
 from torchvision import transforms
 from copy import deepcopy
-from huggingface_hub import hf_hub_download
 from dinov2.models.vision_transformer import vit_base
 from sidewalk_ai_api.model_map import MODEL_MAP
+from sidewalk_ai_api.model_store import model_folder
 
 
 # Resizes to target_size then pads to the nearest multiple so patch_size=14 divides evenly.
@@ -70,10 +70,9 @@ class ImageTagger:
 
         # Initialize model
         self.classifier = DinoVisionTransformerClassifier("base", nc)
-        # Pin the repo commit so every instance serves the same weights, even if the repo is updated.
+        # The pinned folder, whose files main.load_models() has already checked.
         entry = MODEL_MAP["tagger_models"][label_type]
-        model_path = hf_hub_download(f"projectsidewalk/{entry['repo']}", f"{entry['model_id']}.pth",
-                                     revision=entry["revision"])
+        model_path = model_folder(entry, f"tagger {label_type}") / f"{entry['model_id']}.pth"
         model_load = torch.load(model_path, map_location=self.device)
         if 'model_state_dict' in model_load:
             self.classifier.load_state_dict(model_load['model_state_dict'])

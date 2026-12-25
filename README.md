@@ -30,19 +30,48 @@ git submodule init
 git submodule update
 ```
 
-## Download checkpoints
+## Get the models
+
+The models are served from `models/` in this checkout (about 8 GB, not in git). Each one is a folder, `models/<name>/<revision>/`, with a `SHA256SUMS` listing its files. `sidewalk_ai_api/model_map.py` pins the hash of every list, so a missing or changed file stops the build, and stops the API at startup.
+
+`fetch_models.py` fills the folder. It needs only Python 3.9 or newer. Copy the models from your own storage, a folder with the same layout:
+
 ```bash
-./download_models.sh
+export SIDEWALK_MODEL_STORE=/path/to/store
+python3 fetch_models.py
 ```
-This fetches the depth model. The tagger and validator models download from HuggingFace on first start, at the revisions pinned in `sidewalk_ai_api/model_map.py` (the Docker build bakes them into the image).
+
+Or download the published ones from HuggingFace. This happens only when you ask for it, and nothing contacts HuggingFace after that:
+
+```bash
+python3 fetch_models.py --from-huggingface
+```
+
+Use one or the other: with `SIDEWALK_MODEL_STORE` set, `--from-huggingface` is refused.
+
+To start a store, copy a filled `models/` folder to storage that is backed up. Never edit a model's folder in place; you can make the store read-only.
+
+**Disk space:** besides the image, each clone you build in keeps its own `models/` (about 8 GB), and Docker makes a temporary copy of it during a build. `models/` and everything in it must be real files, not links, because Docker copies a link as a link. After a model changes, `fetch_models.py` names old versions you can delete.
+
+### Add or change a model
+
+1. Put its files in a new folder. A validator needs `config.json`, `preprocessor_config.json`, `model.safetensors` and `confidence_precision_map.json` (the same file as `accuracy_mappings/<label_type>.json`); a tagger needs its `.pth`.
+2. Run `python3 fetch_models.py --manifest <folder>`. It writes `SHA256SUMS` and prints its hash.
+3. Rename the folder to `<store>/<name>/<revision>/`. For a model that is only in our storage, the revision is that hash. For one on HuggingFace, it is the commit.
+4. In `model_map.py`, set the entry's `revision`, `manifest_sha256` and `training_date`. For a validator, also set `accuracy_map_sha256`, replace `accuracy_mappings/<label_type>.json`, and update its entry in `accuracy_mappings/provenance.json`.
+5. For a model on HuggingFace, record its files' hashes in `tests/hub_model_files.json`, and a validator's map in `tests/hub_accuracy_maps.json`. The tests check those records against `model_map.py`, and `python3 regression/check_hub_maps.py` checks `model_map.py` and the maps against HuggingFace.
+
+To go back to an older model, revert that change to `model_map.py` and `accuracy_mappings/` and rebuild, or start an older image (below).
 
 ## Build
 
 ```bash
 
-docker  build  -t  sidewalk-ai-api  .
+./docker_build.sh
 
 ```
+
+This needs `python3` 3.9 or newer on the machine. It runs `fetch_models.py`, copies the models into the image, and ends by loading every model on the CPU, with the GPUs hidden. That took 2.5 GB of memory at its peak on a Mac, where most weights stay on disk until used; it has not been measured on Linux, so allow 8 GB. If any step fails, the build stops and the image you had is still the one `./docker_start.sh` uses.
 
 ## Run
 
@@ -84,7 +113,7 @@ docker tag sidewalk-ai-api:<older-tag> sidewalk-ai-api
 
 ```
 
-Each build contains its own copy of every model, so rolling back also rolls back the models. Old builds take several GB each; delete ones you don't need with `docker rmi sidewalk-ai-api:<tag>`.
+Each build contains its own copy of every model, so rolling back also rolls back the models, even if the store has changed since. Old builds take several GB each; delete ones you don't need with `docker rmi sidewalk-ai-api:<tag>`.
 
 ## How production is deployed
 
@@ -121,9 +150,10 @@ Last checked against the server 2026-10-26. Nothing here is secret; the key neve
      `overlay2`, not `vfs`, which stores a full copy of every layer.
   4. `loginctl enable-linger`, so the daemon and container survive logout and reboot. It needs CSE IT here
      (`sudo loginctl enable-linger <username>`).
-  5. Clone this repo with `git clone --recursive` onto the local pool, e.g. `/m-make2/make2/sidewalk-ai-api/`; the
-     build downloads the models itself. Keep a second clone (e.g. `/m-make2/make2/sidewalk-ai-api-dev/`) for testing
-     branches, so the production clone stays on `main`.
+  5. Clone this repo with `git clone --recursive` onto the local pool, e.g. `/m-make2/make2/sidewalk-ai-api/`, and
+     fill its models folder ([Get the models](#get-the-models)). Keep a second clone (e.g.
+     `/m-make2/make2/sidewalk-ai-api-dev/`) for testing branches, so the production clone stays on `main`. Each clone
+     has its own models folder, about 8 GB.
   6. Put the API key in `~/.sidewalk-ai-api.env` (`chmod 600`). It is the website stages' `SIDEWALK_AI_API_KEY`, so
      to change it, change both at the same time. Get it from the current deployer in person, never by chat or ticket.
   7. Run `./docker_build.sh && ./docker_start.sh`, wait for the models to load, and check that
@@ -150,13 +180,28 @@ Last checked against the server 2026-10-26. Nothing here is secret; the key neve
   instance beside production (another ~9-10 GB of VRAM; check `nvidia-smi`). `python3 regression/compare.py` then
   sends a fixed set of labels to both and reports every output that changed (its docstring explains the results).
   Remove it with `docker rm -f sidewalk-ai-api-dev`.
+- **The first time with models in `models/` (API 1.2.7), on dev, before touching production:**
+  1. `python3 --version` must say 3.9 or newer. `./docker_build.sh` checks this too, before it builds anything.
+  2. Check the disk space ([Get the models](#get-the-models)) and fill `models/`.
+  3. Build dev, watching memory during the last build step (`free -h`): if the server runs short, the kernel may stop
+     the build, or something else. Then start dev, and run `regression/compare.py` and `regression/parity_smoke.py`.
+  4. Time a start with a cold disk cache, as after a reboot: every start now reads and checks all 8 GB before loading.
+     Restart dev when the files have dropped out of memory (or ask CSE IT to drop the cache), and time it until
+     `curl http://127.0.0.1:60655/health` answers. That is production's downtime at each deploy, crash or reboot; if
+     it is more than a minute or two, correct the figure under both [Run](#run) and "Deploying".
 - **Deploying.** In the production clone, on `main`: `git fetch`, then `git log --oneline HEAD..origin/main` to check
   the incoming commits are ones you expect (the build runs whatever you check out), then `git pull`. To deploy a tag
   instead: `git fetch --tags`, `git log --oneline HEAD..<tag>`, `git checkout <tag>` (one from before
   `docker_watch.sh` existed also turns the watch off). Either way, then
-  `./docker_build.sh`, `./docker_start.sh`. Expect a minute or two of 502s while the models load. Check
+  `./docker_build.sh && ./docker_start.sh`. If the new commits pin a model that `models/` doesn't have, the build stops
+  and says so, and production keeps running: fill the folder ([Get the models](#get-the-models)) and build again.
+  Expect a minute or two of 502s while the models are checked and loaded. Check
   `docker logs -f sidewalk-ai-api`. Every response, and every `label_ai_assessment` row on the website, carries
   `api_version` and the model revisions, so the database shows what is live.
+- **Going back.** Follow "To roll back to an older build" under [Run](#run): tag the old image and run
+  `./docker_start.sh`. **Don't run `./docker_build.sh`**, which would point the tag at a new build again. Don't check out
+  and build a version before 1.2.7 either: that code knows nothing of `models/` and would copy all 8 GB of it into the
+  image. If you must build one, move `models/` out of the clone first.
 - **Logs.** `docker logs sidewalk-ai-api` has one line per answered request, rejected ones included: the caller's
   address, the time, the request, the status, the response size and the time taken. The address is the
   `X-Forwarded-For` header (`-` for a request that didn't come through Apache). Apache adds the real address at the

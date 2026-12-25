@@ -39,8 +39,9 @@ jobs:
           python -c "import torch; assert torch.__version__.endswith('+cpu'), torch.__version__"
       - run: python -m pytest -q -rs
 
-  # Each validator revision in model_map.py must be published with the accuracy map this repo serves for it. The unit
-  # tests check that against a committed record; this asks HuggingFace (five 11 KB files, no weights, no token).
+  # Each model's files on HuggingFace must be the ones model_map.py pins, and each validator's accuracy map the one this
+  # repo serves for it. The unit tests check that against committed records; this asks HuggingFace (15 small files, no
+  # weights, no token).
   hub-maps:
     runs-on: ubuntu-latest
     timeout-minutes: 10
