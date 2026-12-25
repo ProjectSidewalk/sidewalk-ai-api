@@ -241,7 +241,7 @@ def test_a_required_field_that_is_missing_is_named(api, field):
     ({"camera_pitch": "30"}, True), ({"camera_pitch": "-30"}, True), ({"camera_pitch": "30.001"}, False),
     ({"camera_pitch": "1", "camera_roll": "30"}, True), ({"camera_roll": "-30.001"}, False),
     ({"tilt_beta": "1.5"}, True), ({"tilt_beta": "1.501"}, False), ({"tilt_beta": "0"}, True),
-    ({"pano_width": "65536", "pano_height": "32768"}, True), ({"pano_width": "65537"}, False),
+    ({"pano_width": "65536", "pano_height": "65536"}, True), ({"pano_width": "65537"}, False),
     ({"pano_height": "65537"}, False), ({"pano_width": "1", "pano_height": "1"}, True), ({"pano_width": "0.9"}, False),
     ({"pano_height": "0.9"}, False), ({"pano_width": "inf"}, False),
     ({"coord_frame": " rig "}, True), ({"coord_frame": "Rig"}, False), ({"coord_frame": ""}, True)])
