@@ -59,7 +59,7 @@ To start a store, copy a filled `models/` folder to storage that is backed up. N
 2. Run `python3 fetch_models.py --manifest <folder>`. It writes `SHA256SUMS` and prints its hash.
 3. Rename the folder to `<store>/<name>/<revision>/`. For a model that is only in our storage, the revision is that hash. For one on HuggingFace, it is the commit.
 4. In `model_map.py`, set the entry's `revision`, `manifest_sha256` and `training_date`. For a validator, also set `accuracy_map_sha256`, replace `accuracy_mappings/<label_type>.json`, and update its entry in `accuracy_mappings/provenance.json`.
-5. For a model on HuggingFace, record its files' hashes in `tests/hub_model_files.json`, and a validator's map in `tests/hub_accuracy_maps.json`. Then `python3 regression/check_hub_maps.py` compares all of it with HuggingFace.
+5. For a model on HuggingFace, record its files' hashes in `tests/hub_model_files.json`, and a validator's map in `tests/hub_accuracy_maps.json`. The tests check those records against `model_map.py`, and `python3 regression/check_hub_maps.py` checks `model_map.py` and the maps against HuggingFace.
 
 To go back to an older model, revert that change to `model_map.py` and `accuracy_mappings/` and rebuild, or start an older image (below).
 
@@ -71,7 +71,7 @@ To go back to an older model, revert that change to `model_map.py` and `accuracy
 
 ```
 
-This needs `python3` 3.9 or newer on the machine. It runs `fetch_models.py`, copies the models into the image, and ends by loading every model on the CPU (about 8 GB of memory). If any step fails, the build stops and the image you had is still the one `./docker_start.sh` uses.
+This needs `python3` 3.9 or newer on the machine. It runs `fetch_models.py`, copies the models into the image, and ends by loading every model on the CPU, with the GPUs hidden. That took 2.5 GB of memory at its peak on a Mac, where most weights stay on disk until used; it has not been measured on Linux, so allow 8 GB. If any step fails, the build stops and the image you had is still the one `./docker_start.sh` uses.
 
 ## Run
 
@@ -182,7 +182,8 @@ Last checked against the server 2026-10-26. Nothing here is secret; the key neve
 - **The first time with models in `models/` (API 1.2.7), on dev, before touching production:**
   1. `python3 --version` must say 3.9 or newer. `./docker_build.sh` checks this too, before it builds anything.
   2. Check the disk space ([Get the models](#get-the-models)) and fill `models/`.
-  3. Build and start dev, and run `regression/compare.py` and `regression/parity_smoke.py`.
+  3. Build dev, watching memory during the last build step (`free -h`): if the server runs short, the kernel may stop
+     the build, or something else. Then start dev, and run `regression/compare.py` and `regression/parity_smoke.py`.
   4. Time a start with a cold disk cache, as after a reboot: every start now reads and checks all 8 GB before loading.
      Restart dev when the files have dropped out of memory (or ask CSE IT to drop the cache), and time it until
      `curl http://127.0.0.1:60655/health` answers. That is production's downtime at each deploy, crash or reboot; if

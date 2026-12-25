@@ -58,8 +58,10 @@ def fetch(store=None, from_huggingface=False):
     if store and from_huggingface:
         raise RuntimeError("SIDEWALK_MODEL_STORE is set and --from-huggingface was given; unset one of them")
     entries = [(what, entry, model_store.model_folder(entry, what)) for what, entry in model_store.model_entries()]
-    for what, entry, _ in entries:                       # every pin first, before a long copy or download
-        if not re.fullmatch(r"[0-9a-f]{64}", entry.get("manifest_sha256", "")):
+    model_store.refuse_links("models folder", model_store.models_dir())
+    for what, entry, folder in entries:                  # every pin and link first, before a long copy or download
+        model_store.refuse_links(what, folder.parent, folder)
+        if not re.fullmatch(r"[0-9a-f]{64}", entry.get("manifest_sha256") or ""):
             raise RuntimeError(f"{what}: MODEL_MAP has no manifest_sha256 for it (fetch_models.py --manifest prints it)")
     for what, entry, folder in entries:
         if not os.path.lexists(folder):

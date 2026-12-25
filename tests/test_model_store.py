@@ -108,11 +108,11 @@ def test_a_change_far_into_a_file_is_seen(tmp_path):
             model_store.verify_folder(tmp_path, pin)
 
 
-@pytest.mark.parametrize("argv", [[], ["--check"]])
-def test_a_map_the_weights_were_not_published_with_is_refused(store, monkeypatch, capsys, argv):
+@pytest.mark.parametrize("argv, already_there", [([], False), ([], True), (["--check"], True)])
+def test_a_map_the_weights_were_not_published_with_is_refused(store, monkeypatch, capsys, argv, already_there):
     """Before an image is built, not only when it starts. Every manifest is right here; the pinned map is another."""
     monkeypatch.setenv("SIDEWALK_MODEL_STORE", str(store))
-    if argv:
+    if already_there:
         fetch_models.fetch(str(store))
     monkeypatch.setitem(model_store.MODEL_MAP["validator_models"]["nosidewalk"], "accuracy_map_sha256", "0" * 64)
     monkeypatch.setattr(sys, "argv", ["fetch_models.py", *argv])
@@ -123,6 +123,8 @@ def test_a_map_the_weights_were_not_published_with_is_refused(store, monkeypatch
 def test_a_read_only_store(store):
     """The natural way to keep a store from being edited; the copy must not be read-only or private in turn."""
     folders = [p for p in store.rglob("*") if p.is_dir()]
+    for p in store.rglob("*.*"):
+        p.chmod(0o400)
     for p in folders:
         p.chmod(0o500)
     try:
@@ -135,6 +137,9 @@ def test_a_read_only_store(store):
     plain.mkdir()                                                    # what this account's folders normally get
     for p in model_store.models_dir().glob("*/*/"):
         assert p.stat().st_mode == plain.stat().st_mode, p
+    (plain / "file").write_bytes(b"")
+    for p in model_store.models_dir().rglob("*.*"):
+        assert p.stat().st_mode == (plain / "file").stat().st_mode, p
 
 
 @pytest.mark.parametrize("make_link", [
@@ -151,6 +156,21 @@ def test_links_are_refused(store, make_link):
     path.symlink_to(elsewhere)
     with pytest.raises(RuntimeError, match="is a link"):
         model_store.verify_models()
+
+
+@pytest.mark.parametrize("which", ["name", "models folder"])
+def test_a_link_is_refused_before_anything_is_fetched(store, tmp_path, which):
+    path = validator_folder().parent if which == "name" else model_store.models_dir()   # the validator is fetched last
+    path.parent.mkdir(exist_ok=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    path.symlink_to(elsewhere)
+    with pytest.raises(RuntimeError, match="is a link"):
+        fetch_models.fetch(str(store))
+    assert list(elsewhere.iterdir()) == [] and list(model_store.models_dir().iterdir()) in ([], [path])
+    if which == "models folder":
+        with pytest.raises(RuntimeError, match="is a link"):
+            model_store.verify_models()
 
 
 def test_a_broken_link_is_not_an_absent_model(store):
@@ -171,7 +191,8 @@ def test_two_sources_are_refused(store, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("key, value, message", [
-    ("revision", model_map.PLACEHOLDER_REVISION, "revision is not pinned"), ("manifest_sha256", "", "no manifest_sha256")])
+    ("revision", model_map.PLACEHOLDER_REVISION, "revision is not pinned"), ("manifest_sha256", "", "no manifest_sha256"),
+    ("manifest_sha256", None, "no manifest_sha256")])
 def test_every_pin_is_checked_before_anything_is_fetched(store, monkeypatch, key, value, message):
     entry = model_store.MODEL_MAP["validator_models"]["nosidewalk"]  # the last one fetched
     monkeypatch.setitem(entry, "revision", "a" * 40)
@@ -364,7 +385,7 @@ def test_docker_build_checks_python_first(tmp_path, version, ok):
     fakes = {"docker": 'echo "docker $*"', "git": "echo abc1234", "cat": "echo 1", "date": "echo now"}
     if version:
         fakes["python3"] = (f"""[ "$1" = -c ] || {{ echo "python3 $*"; exit 0; }}\n"""
-                            f"""exec {sys.executable} -c "import sys; sys.version_info = {version}; exec(sys.argv[1])" "$2" """)
+                            f"""exec "{sys.executable}" -c "import sys; sys.version_info = {version}; exec(sys.argv[1])" "$2" """)
     for name, body in fakes.items():
         (folder / name).write_text(f"#!/bin/bash\n{body}\n")
         (folder / name).chmod(0o755)
@@ -378,6 +399,7 @@ def test_docker_build_checks_the_folder_the_image_gets(tmp_path):
     """./models itself, whatever SIDEWALK_MODELS_DIR says, and not a link, which Docker would copy as a link."""
     folder = tmp_path / "bin"
     folder.mkdir()
+    (tmp_path / "API_VERSION").write_text("1\n")
     shutil.copy("docker_build.sh", tmp_path)
     fakes = {"docker": "", "git": "echo abc1234", "python3": 'echo "python3 $1 ${SIDEWALK_MODELS_DIR-unset}"'}
     for name, body in fakes.items():
@@ -411,9 +433,9 @@ def test_the_image_has_every_file_the_api_reads():
 
 def test_the_build_ends_by_starting_up_offline():
     """The image build does what startup does, once everything is in place and with HuggingFace off, so an image that
-    can't start never gets the tag docker_start.sh uses."""
+    can't start never gets the tag docker_start.sh uses. With no GPU in sight: production may be using it."""
     lines = [line for line in open("Dockerfile").read().splitlines() if line and not line.startswith("#")]
-    load = 'RUN SIDEWALK_ALLOW_CPU=1 python3 -c "import main; main.load_models()"'
+    load = 'RUN CUDA_VISIBLE_DEVICES= SIDEWALK_ALLOW_CPU=1 python3 -c "import main; main.load_models()"'
     assert lines.count(load) == 1
     assert "ENV HF_HUB_OFFLINE=1" in lines[:lines.index(load)]
     assert not any(line.startswith(("COPY", "RUN")) for line in lines[lines.index(load) + 1:])
@@ -422,4 +444,5 @@ def test_the_build_ends_by_starting_up_offline():
 def test_what_stays_out_of_the_build():
     ignored = open(".dockerignore").read().splitlines()
     assert "models/*/.fetch-*" in ignored and "checkpoints/" in ignored
+    assert "/checkpoints/" in open(".gitignore").read().splitlines()
     assert "models" not in ignored and "models/" not in ignored

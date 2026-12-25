@@ -843,9 +843,11 @@ def test_hub_record_covers_the_model_map(model_folders):
     """tests/hub_accuracy_maps.json records, for every pinned validator, the sha256 of the map in its folder, and it
     is MODEL_MAP's; the stand-in folders hold the committed maps. A new pin needs its hash read from its own files."""
     record = json.load(open("tests/hub_accuracy_maps.json"))["maps"]
+    files = json.load(open("tests/hub_model_files.json"))["files"]
     for label_type, entry in model_map.MODEL_MAP["validator_models"].items():
         repo, revision = _hub_key(label_type)
         assert record.get(repo, {}).get(revision) == entry["accuracy_map_sha256"], label_type
+        assert files[repo][revision][model_map.MODEL_ACCURACY_MAP] == entry["accuracy_map_sha256"], label_type
         assert (model_folders.root / entry["model_id"] / revision / model_map.MODEL_ACCURACY_MAP).is_file(), label_type
     main.check_accuracy_maps()
 

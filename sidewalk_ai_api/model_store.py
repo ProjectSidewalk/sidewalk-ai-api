@@ -73,13 +73,19 @@ def write_manifest(folder):
     return hashlib.sha256(data).hexdigest()
 
 
-def verify_folder(folder, manifest_sha256, what="model"):
-    """RuntimeError naming ``what`` unless ``folder`` holds exactly the files its pinned manifest lists, unchanged."""
-    folder = Path(folder)
-    for path in (folder.parent, folder, *folder.rglob("*")):
+def refuse_links(what, *paths):
+    """RuntimeError naming ``what`` if any of ``paths`` is a link."""
+    for path in paths:
         if path.is_symlink():
             raise RuntimeError(f"{what}: {path} is a link; Docker would copy the link, not what it points to. Put the "
                                "files themselves there")
+
+
+def verify_folder(folder, manifest_sha256, what="model"):
+    """RuntimeError naming ``what`` unless ``folder`` holds exactly the files its pinned manifest lists, unchanged."""
+    folder = Path(folder)
+    refuse_links(what, folder.parent, folder)            # before rglob, which would walk everything a link points to
+    refuse_links(what, *folder.rglob("*"))
     if not (folder / MANIFEST).is_file():
         raise RuntimeError(f"{what}: {folder} is missing or has no {MANIFEST}; fill the models folder with "
                            "fetch_models.py (in the container: rebuild the image)")
@@ -112,6 +118,7 @@ def verify_model(folder, entry, what):
 
 def verify_models(root=None):
     """Checks every model in MODEL_MAP (about 8 GB read); RuntimeError on the first that is missing or changed."""
+    refuse_links("models folder", Path(root or models_dir()))
     # Threads: hashing releases the GIL, so this takes as long as the disk needs rather than one core.
     with ThreadPoolExecutor(4) as pool:
         checks = [pool.submit(verify_model, model_folder(entry, what, root), entry, what)
