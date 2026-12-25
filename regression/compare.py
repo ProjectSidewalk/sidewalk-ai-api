@@ -20,9 +20,9 @@ Each label is classified as:
     DRIFT  outcomes match, but the validator score or a tag score moved more than --tolerance.
     same   everything within tolerance.
     SKIP   both instances errored on the label, so there's nothing to compare.
-Comparing 1.2.8 or later (B) with an older version (A) gives FAILs that are expected: 1.2.8 stopped suggesting removals
-and "grass", so `tags_not_present` may lose any tag and `tags` may lose 'grass'. Any other difference on a FAIL line is
-a real one.
+API 1.2.8 stopped suggesting removals and "grass", so against an older A nearly every tagger label FAILs. For that one
+comparison, pass --expect-tags-off: B must then have an empty `tags_not_present` and A's `tags` without "grass", and
+nothing else may differ. It is stricter about the rest, since 1.2.8 moves no score: DRIFT becomes FAIL.
 Then a download check sends one label per type to both instances with no city, forcing a download from Google, and
 checks that B succeeds wherever A does (scores aren't compared, since separate downloads can differ).
 
@@ -122,7 +122,17 @@ def website_validation(resp):
     return resp["validation_result"]
 
 
-def compare(a, b, tolerance):
+def without_switched_off_tags(resp):
+    """What API 1.2.8 answers where an older version answered ``resp``: no removals and no "grass"."""
+    resp = dict(resp)
+    if "tags_not_present" in resp:
+        resp["tags_not_present"] = []
+    if "tags" in resp:
+        resp["tags"] = [tag for tag in resp["tags"] if tag != "grass"]
+    return resp
+
+
+def compare(a, b, tolerance, expect_tags_off=False):
     """Returns (verdict, list of difference descriptions, dict of score deltas)."""
     status_a, ra = a[:2]
     status_b, rb = b[:2]
@@ -134,6 +144,9 @@ def compare(a, b, tolerance):
         return "FAIL", [f"unparseable 200 response from {'A' if not isinstance(ra, dict) else 'B'}"], {}
 
     fails, drifts, deltas = [], [], {}
+    if expect_tags_off:
+        ra = without_switched_off_tags(ra)
+        fails += [f"{field} is missing from B" for field in ("tags", "tags_not_present") if field in ra and field not in rb]
     if ra.get("validation_result") != rb.get("validation_result"):
         fails.append(f"validation {ra.get('validation_result')} -> {rb.get('validation_result')}")
     elif website_validation(ra) != website_validation(rb):
@@ -155,7 +168,7 @@ def compare(a, b, tolerance):
         if not d <= tolerance:  # Written this way so a NaN counts as drift.
             drifts.append(f"{name} moved {d:.2e}")
 
-    if fails:
+    if fails or (drifts and expect_tags_off):
         return "FAIL", fails + drifts, deltas
     if drifts:
         return "DRIFT", drifts, deltas
@@ -225,6 +238,9 @@ def main():
     parser.add_argument("--timeout", type=int, default=300, help="Per-request timeout in seconds (default 300)")
     parser.add_argument("--max-slowdown", type=float, default=1.5,
                         help="Fail if B's median time on cached labels is more than this many times A's (default 1.5)")
+    parser.add_argument("--expect-tags-off", action="store_true",
+                        help='For API 1.2.8 against an older A: expect no removals and no "grass" from B, and fail on any '
+                             "other difference, score changes beyond --tolerance included")
     parser.add_argument("--out", help="Optional CSV path to save both full responses for every label")
     args = parser.parse_args()
 
@@ -236,6 +252,7 @@ def main():
     print(f"Comparing A={args.a} vs B={args.b} on {len(labels)} labels (tolerance {args.tolerance:g})\n")
 
     verdicts = Counter()
+    switched_off = 0  # labels where A made a suggestion that --expect-tags-off drops
     max_deltas = defaultdict(float)  # label_type -> largest score change seen
     sources = Counter()
     times = {"A": [], "B": []}  # Request times on labels both served from the cache.
@@ -259,7 +276,9 @@ def main():
             a = call(args.a, key, label, args.timeout)
         if 401 in (a[0], b[0]):
             raise SystemExit("Got 401 Unauthorized: the API key doesn't match the running instance(s).")
-        verdict, notes, deltas = compare(a, b, args.tolerance)
+        verdict, notes, deltas = compare(a, b, args.tolerance, args.expect_tags_off)
+        if args.expect_tags_off and a[0] == b[0] == 200 and isinstance(a[1], dict):
+            switched_off += without_switched_off_tags(a[1]) != a[1]
         verdicts[verdict] += 1
         if deltas:
             max_deltas[label["label_type"]] = max(max_deltas[label["label_type"]], max(deltas.values()))
@@ -301,6 +320,8 @@ def main():
     print("\n=== summary ===")
     print("  " + ", ".join(f"{v}: {verdicts[v]}" for v in ("same", "DRIFT", "FAIL", "SKIP"))
           + f"; download check failures: {download_failures}")
+    if args.expect_tags_off:
+        print(f"  A made a suggestion that --expect-tags-off drops on {switched_off} label(s)")
     print("  largest score change by label type: "
           + ", ".join(f"{t} {d:.2e}" for t, d in sorted(max_deltas.items())))
     print("  image sources: " + ", ".join(f"{s} x{n}" for s, n in sorted(sources.items())))

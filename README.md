@@ -65,7 +65,7 @@ docker  run  --gpus  all  --runtime  nvidia  -d  -p  127.0.0.1:5000:5000  --log-
 
 ```
 
-To test changes next to the production instance, build and start with `dev`. This runs a separate `sidewalk-ai-api-dev` container on `127.0.0.1:60655` (it needs its own ~9–10 GB of VRAM). To reach it from your own machine, tunnel in with `ssh -L 60655:127.0.0.1:60655 <server>` and send requests to `http://localhost:60655/process`. Remove it with `docker rm -f sidewalk-ai-api-dev` when you're done. To check that your changes didn't change the models' outputs, run `python3 regression/compare.py` on the server while both are running; it compares prod and dev on a fixed set of labels.
+To test changes next to the production instance, build and start with `dev`. This runs a separate `sidewalk-ai-api-dev` container on `127.0.0.1:60655` (it needs its own ~9–10 GB of VRAM). To reach it from your own machine, tunnel in with `ssh -L 60655:127.0.0.1:60655 <server>` and send requests to `http://localhost:60655/process`. Remove it with `docker rm -f sidewalk-ai-api-dev` when you're done. To check that your changes didn't change the models' outputs, run `python3 regression/compare.py` on the server while both are running; it compares prod and dev on a fixed set of labels. If prod is older than API 1.2.8 and dev is not, add `--expect-tags-off`: 1.2.8 stopped suggesting tag removals and "grass", and without the flag nearly every label fails.
 
 ```bash
 
@@ -148,7 +148,8 @@ Last checked against the server 2026-10-26. Nothing here is secret; the key neve
   (`docker rm -f sidewalk-ai-api`). Otherwise its watch keeps starting the old container and competes for the port.
 - **Testing a branch first.** In the dev clone, `./docker_build.sh dev && ./docker_start.sh dev` runs a second
   instance beside production (another ~9-10 GB of VRAM; check `nvidia-smi`). `python3 regression/compare.py` then
-  sends a fixed set of labels to both and reports every output that changed (its docstring explains the results).
+  sends a fixed set of labels to both and reports every output that changed (its docstring explains the results). To
+  deploy API 1.2.8 over an older version, run it with `--expect-tags-off`, which allows only that release's change.
   Remove it with `docker rm -f sidewalk-ai-api-dev`.
 - **Deploying.** In the production clone, on `main`: `git fetch`, then `git log --oneline HEAD..origin/main` to check
   the incoming commits are ones you expect (the build runs whatever you check out), then `git pull`. To deploy a tag

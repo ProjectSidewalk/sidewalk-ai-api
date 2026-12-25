@@ -1,5 +1,6 @@
 """What the 2024 tagger may suggest (tag_thresholds.json): no removals, and only the additions in ADDED."""
 import json
+import math
 
 import pytest
 import torch
@@ -8,7 +9,7 @@ from torch import nn
 
 import main
 from sidewalk_ai_api.tagger import ImageTagger
-from tests.test_app import app_with, post  # noqa: F401  (app_with is a fixture)
+from test_app import app_with, post  # noqa: F401  (app_with is a fixture)
 
 with open("tag_thresholds.json") as f:
     THRESHOLDS = json.load(f)
@@ -39,7 +40,7 @@ def tagger_scoring(label_type, p):
 
 @pytest.mark.parametrize("p", [1e-9, 1e-5, 0.01, 0.4, 0.9, 0.9995, 1 - 1e-9])
 @pytest.mark.parametrize("label_type", main.TAGGER_LABEL_TYPES)
-def test_no_score_suggests_a_removal(label_type, p):
+def test_any_score_gives_no_removal_and_only_the_known_additions(label_type, p):
     present, absent, scores = tagger_scoring(label_type, p).inference(Image.new("RGB", (20, 20)))
     assert absent == []
     assert present == [t for t in THRESHOLDS[label_type] if p >= ADDED.get((label_type, t), 2)]
@@ -62,3 +63,18 @@ def test_only_these_tags_can_be_added_at_these_thresholds():
 
 def test_no_tag_has_a_removal_threshold():
     assert [(ty, tag) for ty, tags in THRESHOLDS.items() for tag, c in tags.items() if c["absent"] is not None] == []
+
+
+def test_inference_still_applies_both_kinds_of_threshold():
+    """No shipped tag has an "absent" value, so this is what covers the way back: restoring one in the file."""
+    tagger = tagger_scoring("curbramp", 0.3)
+    score = tagger.inference(Image.new("RGB", (20, 20)))[2]["narrow"]
+    above, below = math.nextafter(score, 1), math.nextafter(score, 0)
+    tagger.tag_thresholds = {"narrow": {"present": score, "absent": None},
+                             "steep": {"present": above, "absent": None},
+                             "surface problem": {"present": None, "absent": score},
+                             "points into traffic": {"present": None, "absent": below},
+                             "not level with street": {"present": None, "absent": None}}
+    present, absent, scores = tagger.inference(Image.new("RGB", (20, 20)))
+    assert (present, absent) == (["narrow"], ["surface problem"])
+    assert scores == dict.fromkeys(tagger.tag_thresholds, score)
