@@ -181,7 +181,7 @@ The sample response below is from API 1.0.4 and the 2025-08 validators; the vers
 Please note that `tag_scores` and `tags` will not be returned if the `label_type` does not match the following:
 `["crosswalk", "curbramp", "obstacle", "surfaceproblem"]`
 
-Likewise, `validation_result`, `validation_score`, and `validation_estimated_accuracy` will not be returned if the `label_type` does not match the following:
+Likewise, `validation_result`, `validation_score`, `validation_map_score`, and `validation_estimated_accuracy` will not be returned if the `label_type` does not match the following:
 `["crosswalk", "curbramp", "obstacle", "surfaceproblem", "nocurbramp"]`
 
 This is because we do not have models for other label types yet.

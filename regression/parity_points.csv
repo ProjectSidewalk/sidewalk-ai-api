@@ -1,0 +1,23 @@
+point_id,x_norm,y_norm,note
+P01,0.12049278846153846,0.5638521634615384,curb ramp (real feature)
+P02,0.25,0.6,sidewalk level
+P03,0.5,0.6,sidewalk level
+P04,0.75,0.62,sidewalk level
+P05,0.4,0.7,"steep, near the rig"
+P06,0.1,0.5,horizon
+P07,0.001,0.6,"seam, left edge"
+P08,0.999,0.58,"seam, right edge"
+P09,0.6,0.92,near nadir
+P10,0.85,0.08,near zenith
+P11,0.7734375,0.545,"both verdicts: NoCurbRamp, Obstacle, SurfaceProblem correct"
+P12,0.8203125,0.64,both verdicts: all but Crosswalk correct
+P13,0.0859375,0.6,"both verdicts: CurbRamp, Crosswalk correct"
+P14,0.1328125,0.64,crop size: Crosswalk
+P15,0.2421875,0.57,crop size: Obstacle
+P16,0.5546875,0.545,"crop size: CurbRamp, NoCurbRamp"
+P17,0.1328125,0.52,crop size: CurbRamp
+P18,0.1796875,0.6,crop size: SurfaceProblem
+P19,0.1015625,0.52,crop size: SurfaceProblem
+P20,0.6171875,0.52,less saturated: Crosswalk
+P21,0.6328125,0.545,less saturated: Crosswalk
+P22,0.3671875,0.6,less saturated: NoCurbRamp
