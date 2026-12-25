@@ -94,7 +94,7 @@ docker  run  --gpus  all  --runtime  nvidia  -d  -p  127.0.0.1:5000:5000  --log-
 
 ```
 
-To test changes next to the production instance, build and start with `dev`. This runs a separate `sidewalk-ai-api-dev` container on `127.0.0.1:60655` (it needs its own ~9–10 GB of VRAM). To reach it from your own machine, tunnel in with `ssh -L 60655:127.0.0.1:60655 <server>` and send requests to `http://localhost:60655/process`. Remove it with `docker rm -f sidewalk-ai-api-dev` when you're done. To check that your changes didn't change the models' outputs, run `python3 regression/compare.py` on the server while both are running; it compares prod and dev on a fixed set of labels.
+To test changes next to the production instance, build and start with `dev`. This runs a separate `sidewalk-ai-api-dev` container on `127.0.0.1:60655` (it needs its own ~9–10 GB of VRAM). To reach it from your own machine, tunnel in with `ssh -L 60655:127.0.0.1:60655 <server>` and send requests to `http://localhost:60655/process`. Remove it with `docker rm -f sidewalk-ai-api-dev` when you're done. To check that your changes didn't change the models' outputs, run `python3 regression/compare.py` on the server while both are running; it compares prod and dev on a fixed set of labels. If prod is older than API 1.2.8 and dev is not, add `--expect-tags-off`: 1.2.8 stopped suggesting tag removals and "grass", and without the flag nearly every label fails. With any other pair of versions the flag itself fails.
 
 ```bash
 
@@ -178,13 +178,15 @@ Last checked against the server 2026-10-26. Nothing here is secret; the key neve
   (`docker rm -f sidewalk-ai-api`). Otherwise its watch keeps starting the old container and competes for the port.
 - **Testing a branch first.** In the dev clone, `./docker_build.sh dev && ./docker_start.sh dev` runs a second
   instance beside production (another ~9-10 GB of VRAM; check `nvidia-smi`). `python3 regression/compare.py` then
-  sends a fixed set of labels to both and reports every output that changed (its docstring explains the results).
+  sends a fixed set of labels to both and reports every output that changed (its docstring explains the results). To
+  deploy API 1.2.8 over an older version, run it with `--expect-tags-off`, which allows only that release's change.
   Remove it with `docker rm -f sidewalk-ai-api-dev`.
 - **The first time with models in `models/` (API 1.2.7), on dev, before touching production:**
   1. `python3 --version` must say 3.9 or newer. `./docker_build.sh` checks this too, before it builds anything.
   2. Check the disk space ([Get the models](#get-the-models)) and fill `models/`.
   3. Build dev, watching memory during the last build step (`free -h`): if the server runs short, the kernel may stop
-     the build, or something else. Then start dev, and run `regression/compare.py` and `regression/parity_smoke.py`.
+     the build, or something else. Then start dev, and run `regression/compare.py --expect-tags-off` (while production
+     is older than 1.2.8) and `regression/parity_smoke.py`.
   4. Time a start with a cold disk cache, as after a reboot: every start now reads and checks all 8 GB before loading.
      Restart dev when the files have dropped out of memory (or ask CSE IT to drop the cache), and time it until
      `curl http://127.0.0.1:60655/health` answers. That is production's downtime at each deploy, crash or reboot; if
@@ -221,7 +223,7 @@ curl -X POST -H "Authorization: Bearer $SIDEWALK_AI_API_KEY" -F "label_type=curb
 
 ```
 Please note that x and y are normalized coordinates (between 0 and 1) on the equirectangular image.
-The sample response below is from API 1.0.4 and the 2025-08 validators; the version, revisions and dates in a current response come from `sidewalk_ai_api/model_map.py`.
+The sample response below is from API 1.0.4 and the 2025-08 validators (since API 1.2.8 `tags_not_present` is always empty); the version, revisions and dates in a current response come from `sidewalk_ai_api/model_map.py`.
 >  ```{"api_version":"1.0.4","image_source":"cache","label_type":"curbramp","tag_scores":{"debris / pooled water":1.6009700232189061e-07,"missing tactile warning":0.9999617338180542,"narrow":9.827788744587451e-06,"not enough landing space":1.6410160696977982e-06,"not level with street":5.565861016521012e-08,"points into traffic":1.844670691752981e-06,"steep":4.775402430823306e-06,"surface problem":4.025090305503909e-08},"tagger_model_id":"validated-dino-cls-b-curbramp-tags-best","tagger_revision":"cbd3a9632fc594a6f62de850757ae199761d0c4a","tagger_training_date":"12-03-2024","tags":["missing tactile warning"],"tags_not_present":["points into traffic","surface problem"],"validation_estimated_accuracy":0.9598393574297188,"validation_result":"correct","validation_score":0.999808132648468,"validator_model_id":"sidewalk-validator-ai-curbramp","validator_revision":"969ad5a33079db7885c9e9a4eb5cd0f39d8fe57a","validator_training_date":"08-16-2025"} ```
 
 Please note that `tag_scores` and `tags` will not be returned if the `label_type` does not match the following:

@@ -20,6 +20,10 @@ Each label is classified as:
     DRIFT  outcomes match, but the validator score or a tag score moved more than --tolerance.
     same   everything within tolerance.
     SKIP   both instances errored on the label, so there's nothing to compare.
+API 1.2.8 stopped suggesting removals and "grass", so against an older A nearly every tagger label FAILs. For that one
+comparison, pass --expect-tags-off: B must then have an empty `tags_not_present` and A's `tags` without "grass", and
+nothing else may differ. It is stricter about the rest, since 1.2.8 moves no score: DRIFT becomes FAIL. Every label FAILs
+unless A's api_version is below 1.2.8 and B's is 1.2.8 or later.
 Then a download check sends one label per type to both instances with no city, forcing a download from Google, and
 checks that B succeeds wherever A does (scores aren't compared, since separate downloads can differ).
 
@@ -36,6 +40,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import statistics
 import time
 import urllib.error
@@ -44,6 +49,7 @@ import urllib.request
 from collections import Counter, defaultdict
 
 MODEL_STAGES = ("project", "depth", "tagger", "validator")  # The Server-Timing stages that run on the GPU.
+TAGS_OFF_SINCE = (1, 2, 8)  # The API version --expect-tags-off is about.
 UNSURE_BELOW = 0.92  # The website treats a validation result as "unsure" below this estimated accuracy.
 DEFAULT_LABELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "labels.csv")
 
@@ -119,7 +125,23 @@ def website_validation(resp):
     return resp["validation_result"]
 
 
-def compare(a, b, tolerance):
+def api_version(resp):
+    """The response's api_version as a tuple, e.g. (1, 2, 8), or None if it is missing or not three numbers."""
+    version = str(resp.get("api_version"))
+    return tuple(map(int, version.split("."))) if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) else None
+
+
+def without_switched_off_tags(resp):
+    """What API 1.2.8 answers where an older version answered ``resp``: no removals and no "grass"."""
+    resp = dict(resp)
+    if "tags_not_present" in resp:
+        resp["tags_not_present"] = []
+    if "tags" in resp:
+        resp["tags"] = [tag for tag in resp["tags"] if tag != "grass"]
+    return resp
+
+
+def compare(a, b, tolerance, expect_tags_off=False):
     """Returns (verdict, list of difference descriptions, dict of score deltas)."""
     status_a, ra = a[:2]
     status_b, rb = b[:2]
@@ -131,6 +153,13 @@ def compare(a, b, tolerance):
         return "FAIL", [f"unparseable 200 response from {'A' if not isinstance(ra, dict) else 'B'}"], {}
 
     fails, drifts, deltas = [], [], {}
+    if expect_tags_off:
+        va, vb = api_version(ra), api_version(rb)
+        if va is None or vb is None or not va < TAGS_OFF_SINCE <= vb:
+            return "FAIL", ["--expect-tags-off needs A older than API 1.2.8 and B at 1.2.8 or later, not "
+                            f"{ra.get('api_version')} and {rb.get('api_version')}"], {}
+        ra = without_switched_off_tags(ra)
+    fails += [f"{field} is missing from B" for field in ("tags", "tags_not_present") if field in ra and field not in rb]
     if ra.get("validation_result") != rb.get("validation_result"):
         fails.append(f"validation {ra.get('validation_result')} -> {rb.get('validation_result')}")
     elif website_validation(ra) != website_validation(rb):
@@ -152,7 +181,7 @@ def compare(a, b, tolerance):
         if not d <= tolerance:  # Written this way so a NaN counts as drift.
             drifts.append(f"{name} moved {d:.2e}")
 
-    if fails:
+    if fails or (drifts and expect_tags_off):
         return "FAIL", fails + drifts, deltas
     if drifts:
         return "DRIFT", drifts, deltas
@@ -222,6 +251,9 @@ def main():
     parser.add_argument("--timeout", type=int, default=300, help="Per-request timeout in seconds (default 300)")
     parser.add_argument("--max-slowdown", type=float, default=1.5,
                         help="Fail if B's median time on cached labels is more than this many times A's (default 1.5)")
+    parser.add_argument("--expect-tags-off", action="store_true",
+                        help='For API 1.2.8 against an older A: expect no removals and no "grass" from B, and fail on any '
+                             "other difference, score changes beyond --tolerance included")
     parser.add_argument("--out", help="Optional CSV path to save both full responses for every label")
     args = parser.parse_args()
 
@@ -233,6 +265,7 @@ def main():
     print(f"Comparing A={args.a} vs B={args.b} on {len(labels)} labels (tolerance {args.tolerance:g})\n")
 
     verdicts = Counter()
+    switched_off = 0  # labels where A made a suggestion that --expect-tags-off drops
     max_deltas = defaultdict(float)  # label_type -> largest score change seen
     sources = Counter()
     times = {"A": [], "B": []}  # Request times on labels both served from the cache.
@@ -256,7 +289,9 @@ def main():
             a = call(args.a, key, label, args.timeout)
         if 401 in (a[0], b[0]):
             raise SystemExit("Got 401 Unauthorized: the API key doesn't match the running instance(s).")
-        verdict, notes, deltas = compare(a, b, args.tolerance)
+        verdict, notes, deltas = compare(a, b, args.tolerance, args.expect_tags_off)
+        if args.expect_tags_off and a[0] == b[0] == 200 and isinstance(a[1], dict) and isinstance(b[1], dict):
+            switched_off += without_switched_off_tags(a[1]) != a[1]
         verdicts[verdict] += 1
         if deltas:
             max_deltas[label["label_type"]] = max(max_deltas[label["label_type"]], max(deltas.values()))
@@ -298,6 +333,8 @@ def main():
     print("\n=== summary ===")
     print("  " + ", ".join(f"{v}: {verdicts[v]}" for v in ("same", "DRIFT", "FAIL", "SKIP"))
           + f"; download check failures: {download_failures}")
+    if args.expect_tags_off:
+        print(f"  A made a suggestion that --expect-tags-off drops on {switched_off} label(s)")
     print("  largest score change by label type: "
           + ", ".join(f"{t} {d:.2e}" for t, d in sorted(max_deltas.items())))
     print("  image sources: " + ", ".join(f"{s} x{n}" for s, n in sorted(sources.items())))
