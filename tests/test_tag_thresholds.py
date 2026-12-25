@@ -74,7 +74,8 @@ def test_inference_still_applies_both_kinds_of_threshold():
                              "steep": {"present": above, "absent": None},
                              "surface problem": {"present": None, "absent": score},
                              "points into traffic": {"present": None, "absent": below},
+                             "missing tactile warning": {"present": above, "absent": score},
                              "not level with street": {"present": None, "absent": None}}
     present, absent, scores = tagger.inference(Image.new("RGB", (20, 20)))
-    assert (present, absent) == (["narrow"], ["surface problem"])
+    assert (present, absent) == (["narrow"], ["surface problem", "missing tactile warning"])
     assert scores == dict.fromkeys(tagger.tag_thresholds, score)
