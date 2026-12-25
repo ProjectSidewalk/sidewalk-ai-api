@@ -44,7 +44,7 @@ def hub_manifest_sha256(repo, entry, revision, cache):
 def main():
     with open(HUB_RECORD) as f:
         record = json.load(f)["maps"]
-    failures = []
+    failures = [] if MODEL_MAP["validator_models"] else ["MODEL_MAP has no validators, so nothing was checked"]
     # A fresh cache, so the hashes are what the hub serves now rather than an earlier download.
     with tempfile.TemporaryDirectory() as cache:
         for what, entry in model_entries():

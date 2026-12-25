@@ -1,0 +1,59 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 13 * * 1"   # weekly, both jobs: the hub or the runner can change with no commit here
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a PR cancels that PR's older run. Every other run is a group of its own, so none on main is cancelled.
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"   # the base image's (see CLAUDE.md, Dependencies)
+      # The image's packages, installed as the Dockerfile does: all of requirements.txt, --no-deps. torch and torchvision
+      # come first, from the CPU index: the same versions without CUDA, which pip then leaves in place.
+      - name: Install requirements.txt, with the CPU build of torch
+        run: |
+          torch=$(bash .github/pin.sh torch)
+          torchvision=$(bash .github/pin.sh torchvision)
+          python -m pip install --no-deps --index-url https://download.pytorch.org/whl/cpu "$torch" "$torchvision"
+          python -m pip install --no-deps -r requirements.txt
+          python -m pip install --no-deps pytest==9.2.0 iniconfig==2.3.1 pluggy==1.7.0
+          python -c "import torch; assert torch.__version__.endswith('+cpu'), torch.__version__"
+      - run: python -m pytest -q -rs
+
+  # Each model's files on HuggingFace must be the ones model_map.py pins, and each validator's accuracy map the one this
+  # repo serves for it. The unit tests check that against committed records; this asks HuggingFace (15 small files, no
+  # weights, no token).
+  hub-maps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install huggingface-hub, with everything it needs held to requirements.txt
+        run: |
+          hub=$(bash .github/pin.sh huggingface-hub)
+          python -m pip install -c requirements.txt "$hub"
+      - run: python regression/check_hub_maps.py

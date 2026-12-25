@@ -934,6 +934,9 @@ def test_live_hub_check_script(fake_hub, monkeypatch, capsys):
     code, out, err = run_hub_check(capsys)
     assert code == 1 and [line.split(" @")[0] for line in err] == ["FAIL validator obstacle", "FAIL obstacle"]
     assert [line for line in out if line.startswith("skip ")] == ["skip validator crosswalk: not on HuggingFace"]
+    monkeypatch.setitem(model_map.MODEL_MAP, "validator_models", {})  # checking nothing is not a pass
+    code, _, err = run_hub_check(capsys)
+    assert code == 1 and "no validators" in err[0]
 
 
 @pytest.mark.parametrize("change", [{"manifest_sha256": "c" * 64}, {"revision": "d" * 40}])
