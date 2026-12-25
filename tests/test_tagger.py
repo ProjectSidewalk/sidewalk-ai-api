@@ -41,6 +41,7 @@ def make_tagger(monkeypatch):
         assert kwargs == {"patch_size": 14, "img_size": 526, "init_values": 1.0, "num_register_tokens": 4, "block_chunks": 0}
         return Backbone()
     monkeypatch.setattr(tagger_module, "vit_base", vit_base)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)   # the same test on a machine with a GPU
     paths = []
 
     def make(label_type, logits, wrapped=False):
@@ -118,9 +119,9 @@ def test_a_tag_the_network_does_not_have_does_not_stop_the_others(make_tagger):
 
 
 @pytest.mark.parametrize("size", [(640, 640), (640, 480), (300, 640), (100, 90)])
-def test_the_network_sees_the_crop_as_in_training(make_tagger, size):
+def test_what_the_network_sees_of_the_crop(make_tagger, size):
     """Squeezed to 256 x 256, then 5 px of black on every side (266 = 19 patches of 14), then ImageNet's mean and
-    spread, in RGB order."""
+    spread, in RGB order. This holds today's preprocessing still; it was not compared with the training code."""
     tagger = make_tagger("curbramp", [0.0] * 10)
     crop = CROP.resize(size)
     tagger.inference(crop)

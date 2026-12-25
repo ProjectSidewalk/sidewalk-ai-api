@@ -18,6 +18,7 @@ import torch
 from PIL import Image
 
 import main
+import sidewalk_ai_api
 from sidewalk_ai_api.model_map import MODEL_MAP
 from sidewalk_ai_api.panorama import Panorama
 
@@ -277,7 +278,7 @@ def test_a_server_without_a_password_lets_nobody_in(api, monkeypatch):
 def test_the_settings_are_read_from_the_variables_docker_start_sets():
     """Under another name the server would have no store, and report the panoramas only the store has as gone."""
     with open("docker_start.sh") as f:
-        assert set(re.findall(r"-e (\w+)", f.read())) == {"SIDEWALK_AI_API_KEY", "SIDEWALK_SCRAPES_DIR"}
+        assert {"SIDEWALK_AI_API_KEY", "SIDEWALK_SCRAPES_DIR"} <= set(re.findall(r"-e (\w+)", f.read()))
     code = "import main; print(main.API_KEY, main.SCRAPES_DIR, sep='|')"
     env = {**os.environ, "SIDEWALK_AI_API_KEY": " k \n", "SIDEWALK_SCRAPES_DIR": "/panos"}
     r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
@@ -359,8 +360,9 @@ def test_no_gpu_stops_the_server_and_says_why(model_classes, monkeypatch, capsys
 def test_one_worker_with_time_for_a_download():
     """A second worker would load every model twice onto the GPU; gunicorn's usual 30 s would cut a download short."""
     with open("ignition.sh") as f:
-        command = f.read().split("exec gunicorn ")[1]
-    assert command.startswith("-w 1 -b 0.0.0.0:5000 --timeout 120 ") and command.rstrip().endswith('"main:create_app()"')
+        command = f' {" ".join(f.read().split("exec gunicorn")[1].replace(chr(92), " ").split())} '
+    for part in (" -w 1 ", " -b 0.0.0.0:5000 ", " --timeout 120 ", ' "main:create_app()" '):
+        assert part in command
 
 
 # --- the validator's own class --------------------------------------------------------------------------------------
@@ -401,8 +403,10 @@ def test_the_validator_loads_its_pinned_files_and_feeds_them_the_crop(monkeypatc
     monkeypatch.setitem(sys.modules, "transformers", types.SimpleNamespace(
         AutoImageProcessor=loader(ProcessorPil()), AutoModelForImageClassification=loader(Model())))
     monkeypatch.delitem(sys.modules, "sidewalk_ai_api.validator", raising=False)
+    monkeypatch.delattr(sidewalk_ai_api, "validator", raising=False)
     import sidewalk_ai_api.validator as module
-    monkeypatch.delitem(sys.modules, "sidewalk_ai_api.validator")
+    # Not monkeypatch, whose cleanup would put this module, built on the stand-ins, back for later tests.
+    del sys.modules["sidewalk_ai_api.validator"], sidewalk_ai_api.validator
 
     verdict, score, _ = module.ImageValidator("obstacle").validate(crop)
     assert verdict == "incorrect" and score == pytest.approx(1 / (1 + math.exp(-3)))

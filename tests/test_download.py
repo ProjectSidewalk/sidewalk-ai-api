@@ -7,6 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 import cv2
 import numpy as np
 import pytest
+import requests
 from PIL import Image
 
 from sidewalk_ai_api import panorama as pano_module
@@ -25,10 +26,11 @@ BLACK = np.zeros_like(TILE)
 
 @pytest.fixture
 def google(monkeypatch):
-    """google(*answers) serves them in turn, the last one for good. ``google.asked`` has every request's (url, options),
-    ``google.waits`` every pause. The clock moves only by those pauses, and by ``google.seconds`` a request."""
+    """google.install(*answers, seconds=0) serves them in turn, the last one for good, and returns a Panorama to ask for
+    tiles. ``google.asked`` has every request's (url, options), ``google.waits`` every pause. The clock moves only by
+    those pauses, and by ``seconds`` a request."""
     clock = types.SimpleNamespace(now=1000.0)
-    google = types.SimpleNamespace(asked=[], waits=[], seconds=0, clock=clock)
+    google = types.SimpleNamespace(asked=[], waits=[], clock=clock)
 
     def sleep(seconds):
         google.waits.append(seconds)
@@ -81,7 +83,7 @@ def test_only_an_all_black_tile_is_past_the_edge(google):
     types.SimpleNamespace(status_code=500, content=b""), types.SimpleNamespace(status_code=429, content=b""),
     answer(TILE, status=206), types.SimpleNamespace(status_code=200, content=b"<html>sorry</html>"),
     types.SimpleNamespace(status_code=200, content=answer(TILE).content[:9000]), answer(TILE[:256]), answer(TILE[:, :511]),
-    ConnectionError("reset")], ids=["500", "429", "206", "html", "half a tile", "too low", "too narrow", "reset"])
+    requests.ConnectionError("reset")], ids=["500", "429", "206", "html", "half a tile", "too low", "too narrow", "reset"])
 def test_three_tries_with_a_longer_pause_before_each(google, bad):
     pano = google.install(bad)
     with pytest.raises(TileUnavailable, match="tile x=1 y=2 zoom=4: ") as error:
@@ -104,7 +106,7 @@ def test_a_refused_tile_is_not_asked_again(google, status):
 
 def test_no_try_starts_after_the_time_budget(google):
     """gunicorn kills the worker at 120 s, and every model loads again. A slow answer uses up 15 s."""
-    pano = google.install(TimeoutError("read timed out"), seconds=15)
+    pano = google.install(requests.ReadTimeout("read timed out"), seconds=15)
     pano.deadline = google.clock.now + 20
     with pytest.raises(TileUnavailable, match="out of time .*read timed out"):
         pano._fetch_tile(1, 2, 4)
@@ -128,7 +130,12 @@ def test_a_refusal_after_the_first_tile_is_not_a_missing_panorama(google):
     assert Panorama("p").failure == "unavailable" and len(google.asked) == 2
 
 
-def test_the_session_is_the_same_for_every_tile_and_keeps_no_cookies():
+def test_the_session_is_the_same_for_every_tile_and_keeps_no_cookies(monkeypatch):
+    """A session per tile would open a connection per tile, which took twice as long."""
+    sessions, tile = [], answer(TILE)
+    monkeypatch.setattr(requests.Session, "request", lambda self, *a, **k: sessions.append(self) or tile)
+    Panorama("p")
+    assert len(sessions) == 11 + 16 * 8 and all(session is pano_module.SESSION for session in sessions)
     adapter = pano_module.SESSION.get_adapter("https://streetviewpixels-pa.googleapis.com/")
     assert adapter.max_retries.total == 1            # what the 120 s sum in test_panorama.py counts on
     assert pano_module.SESSION.cookies.get_policy().allowed_domains() == ()
@@ -148,6 +155,6 @@ def test_the_end_of_a_jpeg_is_looked_for_after_its_whole_header():
     """Every segment of the header is stepped over by its length, whatever bytes are in it."""
     end = b"\xff\xd9"
     header = b"\xff\xd8" + b"\xff\xe0\x00\x04\xff\xda" + b"\xff\xe1\x01\x04" + end * 129 + b"\xff\xdb\x00\x05" + end + b"\x00"
-    picture = b"\xff\xda\x00\x04\x01\x02 picture \xff\x00 "
+    picture = b"\xff\xda\x00\x04\x01\x02" + b"\xff\x00\x20\x00 picture"   # its data can look like one more segment
     assert not pano_module.jpeg_is_whole(header + picture)
     assert pano_module.jpeg_is_whole(header + picture + end) and pano_module.jpeg_is_whole(header + picture + end + b"more")
