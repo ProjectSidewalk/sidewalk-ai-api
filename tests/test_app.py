@@ -9,6 +9,7 @@ import importlib
 import inspect
 import io
 import json
+import math
 import re
 import runpy
 import sys
@@ -56,7 +57,7 @@ class StubValidator:
 
     def validate(self, image):
         self.images.append(image)
-        return "correct", 0.97
+        return "correct", 0.97, 0.9700000286102295                   # the second is float32(0.97)
 
 
 class StubTagger:
@@ -592,6 +593,105 @@ def test_image_validator_loads_the_model_without_hub_kernels(monkeypatch, model_
     assert [repo for repo, _ in loads] == [f"projectsidewalk/{entry['model_id']}"]
     assert loads[0][1]["use_kernels"] is False
     assert loads[0][1]["revision"] == entry["revision"]
+
+
+@pytest.fixture
+def validator_with(monkeypatch):
+    """Returns make(logits): the real ImageValidator around a stand-in model that always answers with those logits."""
+    monkeypatch.setitem(sys.modules, "transformers",
+                        types.SimpleNamespace(AutoImageProcessor=None, AutoModelForImageClassification=None))
+    sys.modules.pop("sidewalk_ai_api.validator", None)
+    validator = importlib.import_module("sidewalk_ai_api.validator")
+
+    def make(logits):
+        v = validator.ImageValidator.__new__(validator.ImageValidator)
+        v.image_processor = lambda image, return_tensors: types.SimpleNamespace(to=lambda device: {})
+        v.model = lambda **inputs: types.SimpleNamespace(logits=logits)
+        v.model.config = types.SimpleNamespace(id2label={0: "correct", 1: "incorrect"})
+        return v
+
+    yield make
+    sys.modules.pop("sidewalk_ai_api.validator", None)
+
+
+def answer_of_1_2_2(logits):
+    """(verdict, confidence) by the code of API 1.2.2, which served one float32 score and looked the map up with it."""
+    probabilities = main.torch.nn.functional.softmax(logits, dim=-1)
+    predicted_label = logits.argmax(-1).item()
+    return {0: "correct", 1: "incorrect"}[predicted_label], probabilities[0, predicted_label].item()
+
+
+def accuracy_of_1_2_2(label_type, verdict, confidence):
+    accuracy = 0
+    for threshold, acc in main.accuracy_mappings[label_type][verdict].items():
+        if float(threshold) <= confidence:
+            accuracy = acc
+    return accuracy
+
+
+def margins_to_sweep(n):
+    """``n`` logit margins from 0 to 45, and ``n`` more over 16.6 to 17.4: between 16.64 and 17.33 the float32 softmax
+    is 1.0 but the float64 one rounds to the value below."""
+    return np.concatenate([np.linspace(0, 45, n), np.linspace(16.6, 17.4, n)]).tolist()
+
+
+def test_validator_score_keeps_apart_what_float32_rounds_to_one(validator_with):
+    """Logit margins of 17, 20 and 25 are all exactly 1.0 in float32. `score` ranks them; `map_score` stays 1.0."""
+    answers = {m: validator_with(main.torch.tensor([[0.0, m]])).validate(None) for m in (0.5, 5.0, 17.0, 20.0, 25.0)}
+    for margin, (verdict, score, map_score) in answers.items():
+        assert verdict == "incorrect"
+        assert score == pytest.approx(1 / (1 + math.exp(-margin)), abs=1e-15)
+        assert map_score == pytest.approx(score, abs=1e-6)
+    assert answers[17.0][1] < answers[20.0][1] < answers[25.0][1] < 1.0
+    assert answers[17.0][2] == answers[20.0][2] == answers[25.0][2] == 1.0
+    assert np.float32(answers[17.0][1]) < 1.0                        # so rounding the score is not the same thing
+    assert validator_with(main.torch.tensor([[0.0, -3.0]])).validate(None)[0] == "correct"
+
+
+def test_map_score_is_bit_for_bit_the_old_confidence(validator_with):
+    """The verdict and the lookup score are exactly API 1.2.2's at every margin, so no accuracy or vote can move."""
+    in_band = 0
+    offsets = np.random.default_rng(0).normal(0, 5, 4000)
+    for margin, offset in zip(margins_to_sweep(2000), offsets):
+        for logits in ([offset, offset + margin], [offset + margin, offset]):
+            logits = main.torch.tensor([logits], dtype=main.torch.float32)
+            verdict, score, map_score = validator_with(logits).validate(None)
+            old_verdict, old_confidence = answer_of_1_2_2(logits)
+            assert (verdict, map_score.hex()) == (old_verdict, old_confidence.hex()), logits
+            assert abs(score - map_score) <= 2**-23                 # what regression/parity_smoke.py allows
+            in_band += map_score == 1.0 and float(np.float32(score)) < 1.0
+    assert in_band > 1000                                            # the sweep did cross the band
+
+
+@pytest.mark.parametrize("label_type", main.VALIDATOR_LABEL_TYPES)
+def test_no_verdict_accuracy_or_vote_changed(app_with, validator_with, monkeypatch, label_type):
+    """The same comparison through /process, for every served map: the response's verdict, lookup score, accuracy and
+    vote (accuracy at or over the website's gate) are what API 1.2.2 returned for the same logits."""
+    client, depth, _ = app_with
+    votes = set()
+    for margin in margins_to_sweep(12):
+        for logits in ([0.0, margin], [margin, 0.0]):
+            logits = main.torch.tensor([logits])
+            monkeypatch.setattr(depth.validator, "validate", validator_with(logits).validate)
+            body = post(client, label_type=label_type).get_json()
+            verdict, confidence = answer_of_1_2_2(logits)
+            accuracy = accuracy_of_1_2_2(label_type, verdict, confidence)
+            assert body["validation_result"] == verdict
+            assert body["validation_map_score"].hex() == confidence.hex()
+            assert body["validation_estimated_accuracy"] == accuracy
+            votes.add(body["validation_estimated_accuracy"] >= 0.92)
+    assert votes == {True, False}
+
+
+def test_the_accuracy_is_looked_up_in_float32(app_with, monkeypatch):
+    """An Obstacle "correct" clears the website's gate only in the map's 1.0 row, so a float64 lookup would lose it."""
+    client, depth, _ = app_with
+    monkeypatch.setattr(depth.validator, "validate", lambda image: ("correct", 0.99999999, 1.0))
+    body = post(client, label_type="obstacle").get_json()
+    table = main.accuracy_mappings["obstacle"]["correct"]
+    assert body["validation_score"] == 0.99999999
+    assert body["validation_map_score"] == 1.0
+    assert body["validation_estimated_accuracy"] == table["1.0"] >= 0.92 > table["0.999999"]
 
 
 def test_download_hf_models_refuses_a_placeholder_before_downloading(monkeypatch):
