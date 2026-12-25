@@ -42,7 +42,7 @@
         "bumpy": {"present": null, "absent": null},
         "construction": {"present": null, "absent": null},
         "cracks": {"present": null, "absent": null},
-        "grass": {"present": 0.878179550170898, "absent": null},
+        "grass": {"present": null, "absent": null},
         "height difference": {"present": 0.990894317626953, "absent": null},
         "narrow sidewalk": {"present": null, "absent": null},
         "rail/tram track": {"present": null, "absent": null},

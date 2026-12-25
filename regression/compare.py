@@ -20,6 +20,9 @@ Each label is classified as:
     DRIFT  outcomes match, but the validator score or a tag score moved more than --tolerance.
     same   everything within tolerance.
     SKIP   both instances errored on the label, so there's nothing to compare.
+Comparing 1.2.8 or later (B) with an older version (A) gives FAILs that are expected: 1.2.8 stopped suggesting removals
+and "grass", so `tags_not_present` may lose any tag and `tags` may lose 'grass'. Any other difference on a FAIL line is
+a real one.
 Then a download check sends one label per type to both instances with no city, forcing a download from Google, and
 checks that B succeeds wherever A does (scores aren't compared, since separate downloads can differ).
 
