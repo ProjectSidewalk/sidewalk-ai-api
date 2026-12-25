@@ -82,9 +82,9 @@ def app_with(monkeypatch):
     depth.validator, depth.tagger = validator, tagger  # so tests can reach the crops through the depth stub
     state = {"image": np.zeros((PANO_H, PANO_W, 3), dtype=np.uint8)}
 
-    def fake_panorama(pano_id, cached_image_path=None):
+    def fake_panorama(pano_id, cached_image_path=None, recorded_size=None):
         pano = Panorama.__new__(Panorama)
-        pano.pano_id, pano.panorama_image, pano.image_source, pano.zoom = pano_id, state["image"], "cache", None
+        pano.pano_id, pano.panorama_image, pano.image_source, pano.failure = pano_id, state["image"], "cache", None
         return pano
 
     monkeypatch.setattr(main, "Panorama", fake_panorama)
@@ -159,7 +159,7 @@ def pano_requests(app_with, monkeypatch):
     paths = []
     fake_panorama = main.Panorama
 
-    def recording_panorama(pano_id, cached_image_path=None):
+    def recording_panorama(pano_id, cached_image_path=None, recorded_size=None):
         paths.append(cached_image_path)
         return fake_panorama(pano_id, cached_image_path)
 
@@ -204,6 +204,37 @@ def test_no_city_means_no_cache_lookup(pano_requests):
     client, _, paths = pano_requests
     assert post(client).status_code == 200 and post(client, city="").status_code == 200
     assert paths == [None, None]
+
+
+@pytest.mark.parametrize("failure, status, message", [
+    ("missing", 502, "Failed to fetch panorama"),             # the website never tries the label again
+    ("unavailable", 503, "Panorama temporarily unavailable"),  # the website tries it again another night
+])
+def test_no_usable_panorama_is_an_error_and_never_a_vote(app_with, monkeypatch, failure, status, message):
+    client, depth, _ = app_with
+    monkeypatch.setattr(main, "Panorama", lambda *a, **k: types.SimpleNamespace(
+        panorama_image=None, image_source=None, failure=failure))
+    r = post(client)
+    assert (r.status_code, r.get_json()) == (status, {"error": message})
+    assert depth.images == [] and depth.validator.images == []
+
+
+@pytest.mark.parametrize("fields, expected", [
+    ({"pano_width": 16384, "pano_height": 8192}, (16384, 8192)), ({}, None), ({"pano_width": 16384}, None),
+    ({"pano_width": "", "pano_height": "nan"}, None), ({"pano_width": "nan", "pano_height": 8192}, None),
+    ({"pano_width": 8192, "pano_height": 16384}, None), ({"pano_width": 1.5, "pano_height": 1}, None)])  # not 2:1
+def test_the_recorded_size_reaches_the_panorama(app_with, monkeypatch, fields, expected):
+    client, _, _ = app_with
+    fake, sizes = main.Panorama, []
+    monkeypatch.setattr(main, "Panorama", lambda pano_id, cached_image_path, recorded_size:
+                        sizes.append(recorded_size) or fake(pano_id))
+    assert post(client, **fields).status_code == 200
+    assert sizes == [expected]
+
+
+@pytest.mark.parametrize("fields", [{"pano_width": 0}, {"pano_height": "tall"}])
+def test_a_bad_recorded_size_is_400(app_with, fields):
+    assert post(app_with[0], **fields).status_code == 400
 
 
 def test_oversized_body_is_a_json_413(app_with):
