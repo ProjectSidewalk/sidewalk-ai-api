@@ -36,8 +36,8 @@ class Backbone(nn.Module):
 
 @pytest.fixture
 def make_tagger(monkeypatch, tmp_path):
-    """make(label_type, logits, wrapped) -> the real ImageTagger, its checkpoint giving class i ``logits[i]``. The
-    checkpoint path it asked for is in ``make.paths``, the HuggingFace revisions in ``make.revisions``."""
+    """make(label_type, logits, wrapped) -> the real ImageTagger, its checkpoint giving class i ``logits[i]``, or
+    with nothing in it (None). The checkpoint path it asked for is in ``make.paths``, the HuggingFace revisions in ``make.revisions``."""
     def vit_base(**kwargs):   # the network the weights were trained in; other numbers would not fit them
         assert kwargs == {"patch_size": 14, "img_size": 526, "init_values": 1.0, "num_register_tokens": 4, "block_chunks": 0}
         return Backbone()
@@ -52,14 +52,13 @@ def make_tagger(monkeypatch, tmp_path):
     monkeypatch.setattr(tagger_module, "model_folder", lambda entry, *a: Path(tmp_path) / entry["repo"], raising=False)
 
     def make(label_type, logits, wrapped=False):
-        logits = torch.as_tensor(logits, dtype=torch.float32)
-        weights = {"classifier.0.weight": torch.zeros(256, 768), "classifier.0.bias": torch.zeros(256),
-                   "classifier.2.weight": torch.zeros(len(logits), 256), "classifier.2.bias": torch.zeros(len(logits))}
-        weights["classifier.0.weight"][0, 0] = 1       # 2 when the norm was applied once
-        weights["classifier.2.weight"][:, 0] = logits / 2
-
-        if wrapped == "empty":
-            weights = {}
+        weights = {}
+        if logits is not None:
+            logits = torch.as_tensor(logits, dtype=torch.float32)
+            weights = {"classifier.0.weight": torch.zeros(256, 768), "classifier.0.bias": torch.zeros(256),
+                       "classifier.2.weight": torch.zeros(len(logits), 256), "classifier.2.bias": torch.zeros(len(logits))}
+            weights["classifier.0.weight"][0, 0] = 1       # 2 when the norm was applied once
+            weights["classifier.2.weight"][:, 0] = logits / 2
 
         def load(path, **kwargs):
             paths.append(str(path))
@@ -92,8 +91,9 @@ def test_weights_of_another_network_are_refused(make_tagger):
     """Rather than serving the random numbers a layer starts with: here a checkpoint for 9 classes, and an empty one."""
     with pytest.raises(RuntimeError, match="size mismatch"):
         make_tagger("curbramp", [0.0] * 9)
-    with pytest.raises(RuntimeError, match="Missing key"):
-        make_tagger("curbramp", [0.0] * 10, wrapped="empty")
+    for wrapped in (False, True):
+        with pytest.raises(RuntimeError, match="Missing key"):
+            make_tagger("curbramp", None, wrapped)
 
 
 def test_thresholds_are_inclusive_and_either_side_can_be_off(make_tagger):
