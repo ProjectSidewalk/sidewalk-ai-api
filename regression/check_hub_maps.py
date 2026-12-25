@@ -26,7 +26,7 @@ HUB_RECORD = "tests/hub_accuracy_maps.json"
 def main():
     with open(HUB_RECORD) as f:
         record = json.load(f)["maps"]
-    failures = []
+    failures = [] if MODEL_MAP["validator_models"] else ["MODEL_MAP has no validators, so nothing was checked"]
     # A fresh cache, so the hashes are what the hub serves now rather than an earlier download.
     with tempfile.TemporaryDirectory() as cache:
         for label_type, entry in MODEL_MAP["validator_models"].items():

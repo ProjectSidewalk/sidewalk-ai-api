@@ -91,8 +91,9 @@ Each build contains its own copy of every model, so rolling back also rolls back
 Last checked against the server 2026-10-26. Nothing here is secret; the key never goes in this repo.
 
 - **Where it runs.** The lab's GPU server. Its Apache serves HTTPS for `sidewalk-ai-api.cs.washington.edu` and
-  forwards every request to `127.0.0.1:60654`, the port `./docker_start.sh` publishes. There is **no deploy webhook,
-  CI job or cron**: merging to `main` deploys nothing until someone runs the steps below on the server.
+  forwards every request to `127.0.0.1:60654`, the port `./docker_start.sh` publishes. There is **no deploy
+  webhook, deploy job or cron** (GitHub Actions only runs the tests): merging to `main` deploys nothing until
+  someone runs the steps below on the server.
 - **Docker is rootless and per account.** There is no system Docker daemon; each account runs its own, so
   `docker ps` shows only your containers and **production belongs to whichever account started it**. Only that
   account (or root) can stop it. It should survive a reboot: see "After a reboot" below.
