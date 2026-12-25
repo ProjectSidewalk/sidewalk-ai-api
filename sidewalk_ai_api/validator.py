@@ -28,13 +28,15 @@ class ImageValidator:
         """Classifies one crop.
 
         Returns ``(verdict, score, map_score)``: the predicted class name ("correct" or "incorrect"), its softmax
-        probability in float64, and the same probability in float32.
+        probability computed in float64, and the same probability computed in float32.
 
-        The two differ only by rounding, but that matters near 1. In float32 every logit margin above about 17 is
-        exactly 1.0, which was 21% of the served Disagrees, so they could not be ranked. ``score`` keeps them apart.
+        The two differ only by rounding, but that matters near 1. In float32 every logit margin from 16.64 (ln 2**24)
+        up is exactly 1.0, which was 21% of the served Disagrees, so they could not be ranked. ``score`` keeps them
+        apart, up to a margin of about 37, where float64 reaches 1.0 too.
         ``map_score`` exists because the accuracy maps were fitted on float32 scores and have a step at exactly 1.0:
         looked up with ``score``, such a label would fall to the step below (for an Obstacle "correct", 0.956 to
-        0.788, under the website's 0.92 gate). Use it only for that lookup.
+        0.788, under the website's 0.92 gate). Use it only for that lookup, and don't compute it by rounding ``score``:
+        for margins 16.64 to 17.33 that gives 0.99999994, not 1.0.
 
         Example: validator.validate(crop) -> ("incorrect", 0.99999999793884..., 1.0)
         """
@@ -43,6 +45,7 @@ class ImageValidator:
             logits = self.model(**inputs).logits
         predicted_label = logits.argmax(-1).item()
         predicted_label_name = self.model.config.id2label[predicted_label]
-        score = F.softmax(logits.double(), dim=-1)[0, predicted_label].item()
+        # .cpu() because not every backend has float64 (Apple's MPS doesn't).
+        score = F.softmax(logits.cpu().double(), dim=-1)[0, predicted_label].item()
         map_score = F.softmax(logits, dim=-1)[0, predicted_label].item()
         return predicted_label_name, score, map_score
