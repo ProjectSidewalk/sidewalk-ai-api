@@ -34,7 +34,9 @@ api = Blueprint("api", __name__)
 
 @api.before_app_request
 def require_api_key():
-    """Rejects any request without the right password, before doing any real work."""
+    """Rejects any request without the right password, before doing any real work. /health needs none."""
+    if request.endpoint == "api.health":
+        return
     provided = request.headers.get("Authorization", "")
     if not API_KEY or not hmac.compare_digest(provided.encode(), EXPECTED_AUTH_HEADER.encode()):
         return jsonify({"error": "Missing or invalid API key"}), 401, {"WWW-Authenticate": "Bearer"}
@@ -310,6 +312,27 @@ def webp_round_trip(image, quality=WEBP_QUALITY):
     buf = io.BytesIO()
     image.save(buf, format="WEBP", quality=quality)
     return Image.open(io.BytesIO(buf.getvalue())).convert("RGB")
+
+
+def store_present():
+    """False when the pano store is configured but empty, missing or unreadable, i.e. not mounted."""
+    if not SCRAPES_DIR:
+        return True
+    try:
+        with os.scandir(SCRAPES_DIR) as entries:
+            return any(True for _ in entries)
+    except OSError:
+        return False
+
+
+@api.route("/health", methods=["GET"])
+def health():
+    """200 once the models are loaded (the app doesn't answer before that) and the pano store is there, else 503.
+
+    One worker serves everything, so a check waits for the request in progress: a slow answer is not a failure.
+    """
+    ok = store_present()
+    return jsonify({"status": "ok" if ok else "pano store missing", "api_version": API_VERSION}), 200 if ok else 503
 
 
 @api.route("/process", methods=["POST"])
