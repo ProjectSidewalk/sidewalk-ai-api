@@ -188,18 +188,20 @@ Last checked against the server 2026-10-26. Nothing here is secret; the key neve
   4. Time a start with a cold disk cache, as after a reboot: every start now reads and checks all 8 GB before loading.
      Restart dev when the files have dropped out of memory (or ask CSE IT to drop the cache), and time it until
      `curl http://127.0.0.1:60655/health` answers. That is production's downtime at each deploy, crash or reboot; if
-     it is more than a minute or two, correct the figure under "Deploying".
+     it is more than a minute or two, correct the figure under both [Run](#run) and "Deploying".
 - **Deploying.** In the production clone, on `main`: `git fetch`, then `git log --oneline HEAD..origin/main` to check
   the incoming commits are ones you expect (the build runs whatever you check out), then `git pull`. To deploy a tag
   instead: `git fetch --tags`, `git log --oneline HEAD..<tag>`, `git checkout <tag>` (one from before
-  `docker_watch.sh` existed also turns the watch off). **To go back to a version before 1.2.7, use its old image
-  ([Build](#build), [Run](#run)), not `git checkout`**: that code knows nothing of `models/` and would copy all 8 GB of
-  it into the image. If you must build one, move `models/` out of the clone first. Either way, then
+  `docker_watch.sh` existed also turns the watch off). Either way, then
   `./docker_build.sh && ./docker_start.sh`. If the new commits pin a model that `models/` doesn't have, the build stops
   and says so, and production keeps running: fill the folder ([Get the models](#get-the-models)) and build again.
   Expect a minute or two of 502s while the models are checked and loaded. Check
   `docker logs -f sidewalk-ai-api`. Every response, and every `label_ai_assessment` row on the website, carries
   `api_version` and the model revisions, so the database shows what is live.
+- **Going back.** Follow "To roll back to an older build" under [Run](#run): tag the old image and run
+  `./docker_start.sh`. **Don't run `./docker_build.sh`**, which would point the tag at a new build again. Don't check out
+  and build a version before 1.2.7 either: that code knows nothing of `models/` and would copy all 8 GB of it into the
+  image. If you must build one, move `models/` out of the clone first.
 - **Logs.** `docker logs sidewalk-ai-api` has one line per answered request, rejected ones included: the caller's
   address, the time, the request, the status, the response size and the time taken. The address is the
   `X-Forwarded-For` header (`-` for a request that didn't come through Apache). Apache adds the real address at the
