@@ -1,0 +1,70 @@
+{
+  "_about": "The sha256 of each pinned model's files at its HuggingFace commit, as HuggingFace serves them (read 2026-12-24). The tests fail when a revision or a manifest_sha256 in MODEL_MAP is changed without the other. Record a new revision's hashes from the hub (get_paths_info gives them for the weights), never from models/; regression/check_hub_maps.py checks MODEL_MAP against the live hub.",
+  "files": {
+    "depth-anything/Depth-Anything-V2-Metric-VKITTI-Base": {
+      "e96fd0c8cedf1825a55b9c61309f754982948df0": {
+        "depth_anything_v2_metric_vkitti_vitb.pth": "4dad67a7cc10b462bca48e6b8569c762b8eb3c1adada170a3851a6d3ba37bb3e"
+      }
+    },
+    "projectsidewalk/sidewalk-tagger-ai-crosswalk": {
+      "7788eb8d836b28df5417fc77970bc7382a9105cf": {
+        "validated-dino-cls-b-crosswalk-tags-best.pth": "2399313abc4b462fa9a708695f6febd05d0bd199e1f7f715af55ee312e618f55"
+      }
+    },
+    "projectsidewalk/sidewalk-tagger-ai-curbramp": {
+      "cbd3a9632fc594a6f62de850757ae199761d0c4a": {
+        "validated-dino-cls-b-curbramp-tags-best.pth": "4d00193aed73fc199049f31cebade51f236bfca92ad9f76adf08a9d08a272833"
+      }
+    },
+    "projectsidewalk/sidewalk-tagger-ai-obstacle": {
+      "27fb9470678725e976fadbdd30ce41ddbbcddf10": {
+        "validated-dino-cls-b-obstacle-tags-best.pth": "da4f7ae0bb21d1a5b13a785ebc8553dcd8746eb823183f5c53332fe078009b6d"
+      }
+    },
+    "projectsidewalk/sidewalk-tagger-ai-surfaceproblem": {
+      "9b8f1053a64577c9041a68b0fe3f58fccb930543": {
+        "validated-dino-cls-b-surfaceproblem-tags-best.pth": "be88b422572a783922fa13f9b63009d5753d7c17039928375fb2c1d0fd4aa335"
+      }
+    },
+    "projectsidewalk/sidewalk-validator-ai-crosswalk": {
+      "b8498b82ebeb6a4b69bfa1c2a1193a868fc97810": {
+        "config.json": "e8bd765aa3ca4de7576de3679de24e2296f99d5c8d7349d07176ae1986de65f3",
+        "preprocessor_config.json": "14e780d86fa1861f8751f868d7f45425b5feb55c38ca26f152ca5097ab30f828",
+        "model.safetensors": "24a2e8d6a0753d35fdf80d6bb2be0f2d3e8630169766d91790bb6cf15ab34f66",
+        "confidence_precision_map.json": "8375e72eaffca87a2b7479c42b29e08df45fec020fa6688e1424447197e5febb"
+      }
+    },
+    "projectsidewalk/sidewalk-validator-ai-curbramp": {
+      "6791a64185caa5e99c8b65a9bd5f05a73961d919": {
+        "config.json": "e8bd765aa3ca4de7576de3679de24e2296f99d5c8d7349d07176ae1986de65f3",
+        "preprocessor_config.json": "14e780d86fa1861f8751f868d7f45425b5feb55c38ca26f152ca5097ab30f828",
+        "model.safetensors": "e5f146e96a7735ecbc7b39776a932bd09690b22efa3ce0917c2d7e3a8e9dc317",
+        "confidence_precision_map.json": "e097f568a71aae6be073629843031028c6d39b9342c396b4ab81827af0ca2ece"
+      }
+    },
+    "projectsidewalk/sidewalk-validator-ai-obstacle": {
+      "64b082c06cb7bef1943e35d707381e777793ad98": {
+        "config.json": "e8bd765aa3ca4de7576de3679de24e2296f99d5c8d7349d07176ae1986de65f3",
+        "preprocessor_config.json": "14e780d86fa1861f8751f868d7f45425b5feb55c38ca26f152ca5097ab30f828",
+        "model.safetensors": "7344c1dd51b81a797f059fc300941dba814ea1bd54429cd90fba9a4252103506",
+        "confidence_precision_map.json": "b76b567a9d83b8ba03478403e53c9f64556fa86f455d703288756a2fa9e1644f"
+      }
+    },
+    "projectsidewalk/sidewalk-validator-ai-surfaceproblem": {
+      "b5497b7111e5216b97697fda410d3f62d933a748": {
+        "config.json": "e8bd765aa3ca4de7576de3679de24e2296f99d5c8d7349d07176ae1986de65f3",
+        "preprocessor_config.json": "14e780d86fa1861f8751f868d7f45425b5feb55c38ca26f152ca5097ab30f828",
+        "model.safetensors": "dc9e415ba60c2c6cda6eab1030af0c9f0bec6e331f11c1cfd412b7881579a53f",
+        "confidence_precision_map.json": "fa4eeec29dbcd164b1d08b43dcb877ef9b86ae19822f9b7bcf8971412742c49e"
+      }
+    },
+    "projectsidewalk/sidewalk-validator-ai-nocurbramp": {
+      "ca7167d9ae145e10db9eaef64b425f2abad40d8a": {
+        "config.json": "e8bd765aa3ca4de7576de3679de24e2296f99d5c8d7349d07176ae1986de65f3",
+        "preprocessor_config.json": "14e780d86fa1861f8751f868d7f45425b5feb55c38ca26f152ca5097ab30f828",
+        "model.safetensors": "e8d765cad6c9f7cf9609353a8199cc1c048ecf09f01a81c95bbf1a1961e491a2",
+        "confidence_precision_map.json": "8dc1f8309df13041bb6e027b720d41a2e0baa9491fb4e123c5e45c584dafbf26"
+      }
+    }
+  }
+}

@@ -36,6 +36,7 @@ if REPO_ROOT not in sys.path:
 os.environ["HF_HUB_OFFLINE"] = "1"
 
 HUB_RECORD = os.path.join(REPO_ROOT, "tests", "hub_accuracy_maps.json")
+HUB_FILES = os.path.join(REPO_ROOT, "tests", "hub_model_files.json")
 
 
 def _hub_maps():
@@ -68,6 +69,14 @@ class FakeHub:
         path.write_bytes(self.maps[(repo_id, revision)])
         return str(path)
 
+    def get_paths_info(self, repo_id, paths, revision=None):
+        """The files' hashes as recorded in tests/hub_model_files.json. As on the hub, a small file (here the accuracy
+        map) comes without one."""
+        with open(HUB_FILES) as f:
+            files = json.load(f)["files"][repo_id][revision]
+        return [types.SimpleNamespace(path=p, lfs=None if p == "confidence_precision_map.json" else
+                                      types.SimpleNamespace(sha256=files[p])) for p in paths if p in files]
+
 
 class ModelFolders:
     """A models folder (SIDEWALK_MODELS_DIR) that holds the recorded accuracy maps and no weights."""
@@ -93,5 +102,6 @@ def model_folders(tmp_path_factory, monkeypatch):
 @pytest.fixture(autouse=True)
 def fake_hub(tmp_path_factory, monkeypatch):
     hub = FakeHub(tmp_path_factory.mktemp("hf_cache"))
-    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(hf_hub_download=hub.hf_hub_download))
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(
+        hf_hub_download=hub.hf_hub_download, HfApi=lambda: hub))
     return hub

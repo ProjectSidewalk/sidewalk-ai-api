@@ -6,13 +6,15 @@
     python3 fetch_models.py --manifest <folder>                   # a new model: write its SHA256SUMS, print the pin
 
 A store has the same layout as the models folder: <name>/<revision>/ (see sidewalk_ai_api/model_store.py). A model
-that is already there is checked, not fetched again. HuggingFace is used only when asked for, never as a fallback, and
-a model with no copy there (its revision is a 64-hex manifest hash, not a commit) has to come from a store.
+that is already there is checked, not fetched again. HuggingFace is used only when asked for, never as a fallback (with
+SIDEWALK_MODEL_STORE set as well, neither is used: say which), and a model with no copy there (its revision is a 64-hex manifest hash, not a commit) has to come from a store.
 
 Standard library only (Python 3.9+), so it runs on the server without installing anything.
 """
 import argparse
+import http.client
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -26,9 +28,13 @@ from sidewalk_ai_api.model_map import model_files
 def copy_from_store(store, entry, what, dest):
     """Copies one model's folder from ``store`` into ``dest``."""
     source = model_store.model_folder(entry, what, store)
-    if not source.is_dir():
-        raise RuntimeError(f"{what}: the store has no {source}")
-    shutil.copytree(source, dest, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".*"))
+    if not (source / model_store.MANIFEST).is_file():
+        raise RuntimeError(f"{what}: the store has no {source / model_store.MANIFEST}")
+    # Contents only: a store is best kept read-only, and a folder copied as read-only could not be moved into place.
+    for name in [*model_store.files_in(source), model_store.MANIFEST]:
+        path = Path(dest) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / name, path)
 
 
 def download_from_huggingface(entry, what, dest):
@@ -49,9 +55,14 @@ def download_from_huggingface(entry, what, dest):
 
 def fetch(store=None, from_huggingface=False):
     """Makes the models folder hold every pinned model. A model is moved into place only once all its files check out."""
-    for what, entry in model_store.model_entries():
-        folder, pin = model_store.model_folder(entry, what), entry.get("manifest_sha256")
-        if not folder.exists():
+    if store and from_huggingface:
+        raise RuntimeError("SIDEWALK_MODEL_STORE is set and --from-huggingface was given; unset one of them")
+    entries = [(what, entry, model_store.model_folder(entry, what)) for what, entry in model_store.model_entries()]
+    for what, entry, _ in entries:                       # every pin first, before a long copy or download
+        if not re.fullmatch(r"[0-9a-f]{64}", entry.get("manifest_sha256", "")):
+            raise RuntimeError(f"{what}: MODEL_MAP has no manifest_sha256 for it (fetch_models.py --manifest prints it)")
+    for what, entry, folder in entries:
+        if not os.path.lexists(folder):
             if not store and not from_huggingface:
                 raise RuntimeError(f"{what}: {folder} is not there yet. Set SIDEWALK_MODEL_STORE to the folder that "
                                    "holds our models, or pass --from-huggingface to download the published ones")
@@ -64,17 +75,20 @@ def fetch(store=None, from_huggingface=False):
                     download_from_huggingface(entry, what, partial)
                 else:
                     copy_from_store(store, entry, what, partial)
-                model_store.verify_folder(partial, pin, what)
+                model_store.verify_model(partial, entry, what)
                 partial.rename(folder)
         else:
-            model_store.verify_folder(folder, pin, what)
+            model_store.verify_model(folder, entry, what)
         print(f"ok  {what:25} {folder}", flush=True)
 
 
-def unpinned_folders():
-    """Folders in the models folder that no MODEL_MAP entry names, e.g. a version served before."""
+def unpinned_paths():
+    """What is in the models folder that no MODEL_MAP entry names: a version served before, or a stray file."""
     pinned = {model_store.model_folder(entry, what) for what, entry in model_store.model_entries()}
-    return sorted(p for p in model_store.models_dir().glob("*/*") if p.is_dir() and p not in pinned)
+    names = {p.parent for p in pinned}
+    paths = [p for p in model_store.models_dir().glob("*") if p not in names]
+    paths += [p for name in names for p in name.glob("*") if p not in pinned]
+    return sorted(p for p in paths if p.name != ".DS_Store")
 
 
 def main():
@@ -92,12 +106,12 @@ def main():
             model_store.verify_models()
         else:
             fetch(os.environ.get("SIDEWALK_MODEL_STORE"), args.from_huggingface)
-    except (RuntimeError, OSError) as e:                 # OSError covers failed downloads and copies
+    except (RuntimeError, OSError, http.client.HTTPException) as e:   # the last two: failed copies and downloads
         print(f"ERROR: {e}", file=sys.stderr)
         return 1
-    # The image would carry these too, at over 1 GB each.
-    for folder in unpinned_folders():
-        print(f"WARNING: {folder} is not a pinned model; delete it to keep it out of the image", file=sys.stderr)
+    # The image would carry these too, and an old version is up to 1.2 GB.
+    for path in unpinned_paths():
+        print(f"WARNING: {path} is not a pinned model; delete it to keep it out of the image", file=sys.stderr)
     return 0
 
 

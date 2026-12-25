@@ -20,9 +20,6 @@ COPY accuracy_mappings ./accuracy_mappings
 COPY dinov2 ./dinov2
 COPY Depth-Anything-V2 ./Depth-Anything-V2
 COPY sidewalk_ai_api ./sidewalk_ai_api
-# Every file must be the pinned one; startup checks again.
-RUN python3 fetch_models.py --check
-
 # Keep freed memory in the process for reuse. Each request makes several ~100 MB arrays, and by default glibc returns
 # each one to the kernel when freed, so the next is fresh memory that has to be faulted in page by page. When the
 # server is short of free memory, that took ~300 ms per array instead of ~15 ms.
@@ -30,6 +27,10 @@ ENV MALLOC_MMAP_THRESHOLD_=1073741824 MALLOC_TRIM_THRESHOLD_=4294967296
 
 # The models load from /app/models. This makes sure transformers never tries to contact HuggingFace.
 ENV HF_HUB_OFFLINE=1
+
+# Do what startup does: check every file and accuracy map, then load every model (on the CPU, about 8 GB of memory). An
+# image that could not start fails here, before it gets the tag that ./docker_start.sh would replace production with.
+RUN SIDEWALK_ALLOW_CPU=1 python3 -c "import main; main.load_models()"
 
 EXPOSE 5000
 

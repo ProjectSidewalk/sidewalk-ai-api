@@ -47,14 +47,19 @@ Or download the published ones from HuggingFace. This happens only when you ask 
 python3 fetch_models.py --from-huggingface
 ```
 
-To start a store, copy a filled `models/` folder to storage that is backed up. Never edit a model's folder in place.
+Use one or the other: with `SIDEWALK_MODEL_STORE` set, `--from-huggingface` is refused.
+
+To start a store, copy a filled `models/` folder to storage that is backed up. Never edit a model's folder in place; you can make the store read-only.
+
+**Disk space:** besides the image, each clone you build in keeps its own `models/` (about 8 GB), and Docker makes a temporary copy of it during a build. `models/` and everything in it must be real files, not links, because Docker copies a link as a link. After a model changes, `fetch_models.py` names old versions you can delete.
 
 ### Add or change a model
 
 1. Put its files in a new folder. A validator needs `config.json`, `preprocessor_config.json`, `model.safetensors` and `confidence_precision_map.json` (the same file as `accuracy_mappings/<label_type>.json`); a tagger needs its `.pth`.
 2. Run `python3 fetch_models.py --manifest <folder>`. It writes `SHA256SUMS` and prints its hash.
 3. Rename the folder to `<store>/<name>/<revision>/`. For a model that is only in our storage, the revision is that hash. For one on HuggingFace, it is the commit.
-4. In `model_map.py`, set the entry's `revision`, `manifest_sha256` and `training_date`. For a validator, also set `accuracy_map_sha256`, and update `accuracy_mappings/`.
+4. In `model_map.py`, set the entry's `revision`, `manifest_sha256` and `training_date`. For a validator, also set `accuracy_map_sha256`, replace `accuracy_mappings/<label_type>.json`, and update its entry in `accuracy_mappings/provenance.json`.
+5. For a model on HuggingFace, record its files' hashes in `tests/hub_model_files.json`, and a validator's map in `tests/hub_accuracy_maps.json`. Then `python3 regression/check_hub_maps.py` compares all of it with HuggingFace.
 
 To go back to an older model, revert that change to `model_map.py` and `accuracy_mappings/` and rebuild, or start an older image (below).
 
@@ -66,7 +71,7 @@ To go back to an older model, revert that change to `model_map.py` and `accuracy
 
 ```
 
-This runs `fetch_models.py`, then copies the models into the image.
+This needs `python3` 3.9 or newer on the machine. It runs `fetch_models.py`, copies the models into the image, and ends by loading every model on the CPU (about 8 GB of memory). If any step fails, the build stops and the image you had is still the one `./docker_start.sh` uses.
 
 ## Run
 
@@ -174,10 +179,20 @@ Last checked against the server 2026-10-26. Nothing here is secret; the key neve
   instance beside production (another ~9-10 GB of VRAM; check `nvidia-smi`). `python3 regression/compare.py` then
   sends a fixed set of labels to both and reports every output that changed (its docstring explains the results).
   Remove it with `docker rm -f sidewalk-ai-api-dev`.
+- **The first time with models in `models/` (API 1.2.7), on dev, before touching production:**
+  1. `python3 --version` must say 3.9 or newer. `./docker_build.sh` checks this too, before it builds anything.
+  2. Check the disk space ([Get the models](#get-the-models)) and fill `models/`.
+  3. Build and start dev, and run `regression/compare.py` and `regression/parity_smoke.py`.
+  4. Time a start with a cold disk cache, as after a reboot: every start now reads and checks all 8 GB before loading.
+     Restart dev when the files have dropped out of memory (or ask CSE IT to drop the cache), and time it until
+     `curl http://127.0.0.1:60655/health` answers. That is production's downtime at each deploy, crash or reboot; if
+     it is more than a minute or two, correct the figure under "Deploying".
 - **Deploying.** In the production clone, on `main`: `git fetch`, then `git log --oneline HEAD..origin/main` to check
   the incoming commits are ones you expect (the build runs whatever you check out), then `git pull`. To deploy a tag
   instead: `git fetch --tags`, `git log --oneline HEAD..<tag>`, `git checkout <tag>` (one from before
-  `docker_watch.sh` existed also turns the watch off). Either way, then
+  `docker_watch.sh` existed also turns the watch off). **To go back to a version before 1.2.7, use its old image
+  ([Build](#build), [Run](#run)), not `git checkout`**: that code knows nothing of `models/` and would copy all 8 GB of
+  it into the image. If you must build one, move `models/` out of the clone first. Either way, then
   `./docker_build.sh && ./docker_start.sh`. If the new commits pin a model that `models/` doesn't have, the build stops
   and says so, and production keeps running: fill the folder ([Get the models](#get-the-models)) and build again.
   Expect a minute or two of 502s while the models are checked and loaded. Check

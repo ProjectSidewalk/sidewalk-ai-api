@@ -907,25 +907,41 @@ def test_startup_refuses_a_provenance_entry_missing_metadata(monkeypatch, tmp_pa
         main.check_accuracy_maps(["crosswalk"])
 
 
+def run_hub_check(capsys):
+    """regression/check_hub_maps.py's exit code and what it printed, on stdout and on stderr."""
+    with pytest.raises(SystemExit) as done:
+        runpy.run_path("regression/check_hub_maps.py", run_name="__main__")
+    printed = capsys.readouterr()
+    return done.value.code, printed.out.splitlines(), printed.err.splitlines()
+
+
 def test_live_hub_check_script(fake_hub, monkeypatch, capsys):
-    """regression/check_hub_maps.py (run by hand against the real hub) passes on the committed set and names a
-    validator whose hub map is not what MODEL_MAP, the map file and the record say; here against the stand-in hub."""
-    with pytest.raises(SystemExit) as done:
-        runpy.run_path("regression/check_hub_maps.py", run_name="__main__")
-    assert done.value.code == 0 and capsys.readouterr().out.count("ok ") == len(main.VALIDATOR_LABEL_TYPES)
+    """regression/check_hub_maps.py (run by hand and by CI against the real hub) passes on the committed set and names
+    a validator whose hub map is not what MODEL_MAP, the map file and the record say; here against the stand-in hub."""
+    code, out, _ = run_hub_check(capsys)
+    assert code == 0
+    assert len(out) == len(list(model_store.model_entries())) + len(main.VALIDATOR_LABEL_TYPES)
+    assert all(line.startswith("ok ") for line in out)
     fake_hub.maps[_hub_key("obstacle")] = b"{}"                      # the hub holds another map than all three say
-    with pytest.raises(SystemExit) as done:
-        runpy.run_path("regression/check_hub_maps.py", run_name="__main__")
-    assert done.value.code == 1 and "FAIL obstacle" in capsys.readouterr().err
+    code, _, err = run_hub_check(capsys)
+    assert code == 1 and [line.split(" @")[0] for line in err] == ["FAIL validator obstacle", "FAIL obstacle"]
     # a validator only we hold has no hub copy to compare: it is skipped, and the ones after it still checked
     first = next(iter(model_map.MODEL_MAP["validator_models"].values()))
     for key in ("revision", "manifest_sha256"):
         monkeypatch.setitem(first, key, "c" * 64)
-    with pytest.raises(SystemExit) as done:
-        runpy.run_path("regression/check_hub_maps.py", run_name="__main__")
-    printed = capsys.readouterr()
-    assert done.value.code == 1 and [line.split(" @")[0] for line in printed.err.splitlines()] == ["FAIL obstacle"]
-    assert printed.out.count("skip ") == 1
+    code, out, err = run_hub_check(capsys)
+    assert code == 1 and [line.split(" @")[0] for line in err] == ["FAIL validator obstacle", "FAIL obstacle"]
+    assert [line for line in out if line.startswith("skip ")] == ["skip validator crosswalk: not on HuggingFace"]
+
+
+@pytest.mark.parametrize("change", [{"manifest_sha256": "c" * 64}, {"revision": "d" * 40}])
+def test_a_revision_and_its_files_are_pinned_together(monkeypatch, capsys, change):
+    """tests/hub_model_files.json records the hub's hashes per revision, so neither pin can be edited alone."""
+    entry = model_map.MODEL_MAP["tagger_models"]["curbramp"]
+    for key, value in change.items():
+        monkeypatch.setitem(entry, key, value)
+    code, _, err = run_hub_check(capsys)
+    assert code == 1 and len(err) == 1 and err[0].startswith("FAIL tagger curbramp")
 
 
 def test_load_models_checks_the_files_then_the_maps_first(monkeypatch):

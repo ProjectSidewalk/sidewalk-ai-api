@@ -165,3 +165,5 @@ cython_debug/
 
 # The pinned models (fetch_models.py), about 8 GB.
 /models/
+# The depth model was here before API 1.2.7.
+/checkpoints/

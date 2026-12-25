@@ -14,7 +14,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from sidewalk_ai_api.model_map import MODEL_MAP, pinned_revision
+from sidewalk_ai_api.model_map import MODEL_ACCURACY_MAP, MODEL_MAP, check_model_accuracy_map, pinned_revision
 
 MANIFEST = "SHA256SUMS"
 
@@ -52,16 +52,23 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
-def _files_in(folder):
+def files_in(folder):
     """Relative paths of the files under ``folder``, sorted; hidden ones (.DS_Store) and the manifest are left out."""
     paths = (p.relative_to(folder) for p in Path(folder).rglob("*") if not p.is_dir())
     return sorted(p.as_posix() for p in paths if p.as_posix() != MANIFEST and not any(x.startswith(".") for x in p.parts))
 
 
+def manifest_bytes(hashes):
+    """The SHA256SUMS of ``{file: sha256}``, e.g. ``{"a.pth": "ab..."}`` -> ``b"ab...  a.pth\\n"``."""
+    return "".join(f"{hashes[name]}  {name}\n" for name in sorted(hashes)).encode()
+
+
 def write_manifest(folder):
     """Writes ``folder``'s SHA256SUMS from the files in it and returns the SHA-256 to pin as ``manifest_sha256``."""
-    lines = [f"{file_sha256(Path(folder) / name)}  {name}\n" for name in _files_in(folder)]
-    data = "".join(lines).encode()
+    names = files_in(folder)
+    if not names:
+        raise RuntimeError(f"{folder} is missing or has no files")
+    data = manifest_bytes({name: file_sha256(Path(folder) / name) for name in names})
     (Path(folder) / MANIFEST).write_bytes(data)
     return hashlib.sha256(data).hexdigest()
 
@@ -69,6 +76,10 @@ def write_manifest(folder):
 def verify_folder(folder, manifest_sha256, what="model"):
     """RuntimeError naming ``what`` unless ``folder`` holds exactly the files its pinned manifest lists, unchanged."""
     folder = Path(folder)
+    for path in (folder.parent, folder, *folder.rglob("*")):
+        if path.is_symlink():
+            raise RuntimeError(f"{what}: {path} is a link; Docker would copy the link, not what it points to. Put the "
+                               "files themselves there")
     if not (folder / MANIFEST).is_file():
         raise RuntimeError(f"{what}: {folder} is missing or has no {MANIFEST}; fill the models folder with "
                            "fetch_models.py (in the container: rebuild the image)")
@@ -82,20 +93,28 @@ def verify_folder(folder, manifest_sha256, what="model"):
         if not match:
             raise RuntimeError(f"{what}: {folder / MANIFEST} has a line that is not '<sha256>  <file>': {line!r}")
         listed[match.group(2)] = match.group(1)
-    present = _files_in(folder)
+    present = files_in(folder)
     if sorted(listed) != present:
-        raise RuntimeError(f"{what}: {folder} should hold {sorted(listed)} but holds {present}")
+        raise RuntimeError(f"{what}: {folder} should hold {sorted(listed)} but holds {present}; delete "
+                           "that folder and run fetch_models.py again")
     for name, want in listed.items():
         got = file_sha256(folder / name)
         if got != want:
             raise RuntimeError(f"{what}: {folder / name} has sha256 {got}, but {MANIFEST} says {want}")
 
 
+def verify_model(folder, entry, what):
+    """verify_folder(), and for a validator also that its accuracy map is the one MODEL_MAP binds to it."""
+    verify_folder(folder, entry.get("manifest_sha256"), what)
+    if "accuracy_map_sha256" in entry:
+        check_model_accuracy_map(Path(folder) / MODEL_ACCURACY_MAP, entry, what)
+
+
 def verify_models(root=None):
     """Checks every model in MODEL_MAP (about 8 GB read); RuntimeError on the first that is missing or changed."""
     # Threads: hashing releases the GIL, so this takes as long as the disk needs rather than one core.
     with ThreadPoolExecutor(4) as pool:
-        checks = [pool.submit(verify_folder, model_folder(entry, what, root), entry.get("manifest_sha256"), what)
+        checks = [pool.submit(verify_model, model_folder(entry, what, root), entry, what)
                   for what, entry in model_entries()]
         for check in checks:
             check.result()

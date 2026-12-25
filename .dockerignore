@@ -167,3 +167,5 @@ cython_debug/
 
 # Half-finished downloads (fetch_models.py).
 models/*/.fetch-*
+# The depth model was here before API 1.2.7.
+checkpoints/
