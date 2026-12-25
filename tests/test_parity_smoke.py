@@ -119,6 +119,42 @@ def test_the_two_scores_may_differ_by_two_float32_steps_and_no_more():
     assert len(problems) == 1 and "not the float32 softmax" in problems[0]
 
 
+@pytest.mark.parametrize("short_of_one, map_score, ok", [
+    (1 + 8.4e-7, 1.0, True),                                           # about the most seen in 96 million samples
+    (1 + 5e-6, 1.0, True),
+    (1 + 2e-5, 1.0, False),
+    (1 - 5e-6, BELOW_ONE, True),
+    (1 - 2e-5, BELOW_ONE, False),
+])
+def test_the_switch_to_one_has_room_for_float32_rounding(short_of_one, map_score, ok):
+    resp = good_response("obstacle", 1 - short_of_one * 2**-24, map_score=map_score)
+    assert (ps.check_response(resp, "obstacle", MAPS) == []) == ok
+
+
+def test_a_correct_answer_right_at_the_switch_passes():
+    """Logits -6.635531902313232 and 10: float32 rounds their difference up, so its softmax is 1.0 a little early."""
+    torch = pytest.importorskip("torch")
+    logits = torch.tensor([[-6.635531902313232, 10.0]])
+    score, map_score = (torch.softmax(x, dim=-1)[0, 1].item() for x in (logits.double(), logits))
+    assert map_score == 1.0 and 1 - score > 2**-24
+    assert ps.check_response(good_response("obstacle", score, map_score=map_score), "obstacle", MAPS) == []
+
+
+def test_the_map_check_needs_only_a_sound_lookup_score():
+    """It runs without validation_score, and says nothing about the map when the lookup score or accuracy is unusable."""
+    resp = good_response()
+    resp["validation_estimated_accuracy"] = 0.5
+    del resp["validation_score"]
+    problems = ps.check_response(resp, "curbramp", MAPS)
+    assert len(problems) == 2 and "missing validation_score" in problems
+    assert any("this checkout's map gives" in p for p in problems)
+    for changes, expected in (({"validation_map_score": float("nan")}, "validation_map_score = nan"),
+                              ({"validation_estimated_accuracy": float("nan")}, "validation_estimated_accuracy = nan"),
+                              ({"validation_map_score": None}, "validation_map_score is NoneType")):
+        problems = ps.check_response({**good_response(), **changes}, "curbramp", MAPS)
+        assert len(problems) == 1 and expected in problems[0], problems
+
+
 def test_the_accuracy_must_be_the_maps_exactly():
     resp = good_response()
     resp["validation_estimated_accuracy"] += 1e-10
