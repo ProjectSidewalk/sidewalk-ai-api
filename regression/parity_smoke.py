@@ -24,6 +24,7 @@ Then, with the dev instance up (`./docker_build.sh dev && ./docker_start.sh dev`
     python3 regression/parity_smoke.py                       # dev on :60655
     python3 regression/parity_smoke.py --url http://127.0.0.1:60654/process   # prod
 
+The instance must run API 1.2.3 or later: an older one doesn't return validation_map_score, so every row fails.
 Uses only the standard library. The API key comes from SIDEWALK_AI_API_KEY or ~/.sidewalk-ai-api.env, as compare.py.
 
 Run it on the server host (an SSH session on the machine that runs the container), not from a laptop: the ISA
@@ -181,6 +182,7 @@ def check_response(resp, label_type, maps=None):
     problems = []
 
     def need(name, types, ok=lambda v: True, why=""):
+        """The field's value, or None after reporting that it is missing, of the wrong type or not ``ok``."""
         if name not in resp:
             problems.append(f"missing {name}")
             return None
@@ -190,6 +192,7 @@ def check_response(resp, label_type, maps=None):
             return None
         if not ok(v):
             problems.append(f"{name} = {v!r}{': ' + why if why else ''}")
+            return None
         return v
 
     def is_date(v):
@@ -204,8 +207,19 @@ def check_response(resp, label_type, maps=None):
     need("tilt_applied", bool)
     need("coord_frame", str, lambda v: v in ("level", "rig"))
     result = need("validation_result", str, lambda v: v in ("correct", "incorrect"))
-    score = need("validation_score", (int, float), lambda v: 0.0 <= v <= 1.0)
+    float64_score = need("validation_score", (int, float), lambda v: 0.0 <= v <= 1.0)
+    score = need("validation_map_score", (int, float), lambda v: 0.0 <= v <= 1.0)   # what the API reads the map with
     accuracy = need("validation_estimated_accuracy", (int, float), lambda v: 0.0 <= v <= 1.0)
+    # validation_map_score is the float32 softmax and validation_score the float64 one, so they are at most two float32
+    # steps apart, and the float32 one is exactly 1.0 from a logit margin of ln(2**24) up. That second test catches a
+    # server that rounds the float64 score instead, which reads the row below 1.0 for some of those labels. Its 1e-5
+    # allows for float32 rounding the margin itself, which moved the switch by up to 8.5e-7 in 96 million samples.
+    if float64_score is not None and score is not None:
+        short_of_one = (1 - float64_score) / 2**-24
+        if (abs(float64_score - score) > 2**-23 or (score == 1.0 and short_of_one > 1 + 1e-5)
+                or (score < 1.0 and short_of_one < 1 - 1e-5)):
+            problems.append(f"validation_map_score {score!r} is not the float32 softmax behind "
+                            f"validation_score {float64_score!r}")
     need("validator_model_id", str, lambda v: v == f"sidewalk-validator-ai-{label_type}")
     need("validator_training_date", str, is_date, "not MM-dd-yyyy")
     need("validator_revision", str, lambda v: v == MODEL_MAP["validator_models"][label_type]["revision"], "not the pinned one")
@@ -217,10 +231,11 @@ def check_response(resp, label_type, maps=None):
         need("tagger_training_date", str, is_date, "not MM-dd-yyyy")
         need("tagger_revision", str, lambda v: v == MODEL_MAP["tagger_models"][label_type]["revision"], "not the pinned one")
     if maps and result in ("correct", "incorrect") and score is not None and accuracy is not None:
-        want = lookup_accuracy(maps[label_type][result], float(score))
-        if abs(float(accuracy) - want) > 1e-9:
+        want = lookup_accuracy(maps[label_type][result], score)
+        if accuracy != want:
             problems.append(f"validation_estimated_accuracy {accuracy} but this checkout's map gives {want} at "
-                            f"confidence {score}: the instance serves a different accuracy_mappings/{label_type}.json")
+                            f"validation_map_score {score!r}: the instance serves a different "
+                            f"accuracy_mappings/{label_type}.json or looked it up with another score")
     return problems
 
 

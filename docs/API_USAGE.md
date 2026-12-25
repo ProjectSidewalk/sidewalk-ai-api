@@ -58,7 +58,8 @@ The API returns a JSON object containing the results of the analysis.
 | `tagger_training_date`                        | String | A standard MM-DD-YYYY date indicating when the tagger model was trained.                                                 |
 | `tagger_revision`                        | String | The HuggingFace commit of the tagger model, which identifies its exact weights.                                                 |
 | `validation_result`           | String           | The model's overall conclusion about the validity of the label. A value of `"correct"` indicates that the model agrees with the presence of the specified label type. Likewise, `"incorrect"` signifies the opposite. |
-| `validation_score`            | Float            | A confidence score (between 0 and 1) corresponding to the `validation_result`. A higher score indicates greater confidence in the validation conclusion.                         |
+| `validation_score`            | Float            | A confidence score (between 0 and 1) corresponding to the `validation_result`. A higher score indicates greater confidence in the validation conclusion. Since API 1.2.3 it is computed in float64, so very confident predictions stay distinguishable (before, any from about 0.99999994 up were returned as exactly 1.0; now that happens only within about 1e-16 of 1). Don't look accuracies up with this score; use `validation_map_score`. |
+| `validation_map_score`        | Float            | The same confidence computed in float32 (since API 1.2.3): the exact value `validation_estimated_accuracy` was looked up with in `accuracy_mappings/`. Use it only to repeat that lookup; see [Repeating the accuracy lookup](#repeating-the-accuracy-lookup). |
 | `validation_estimated_accuracy` | Float            | An estimate of the model's accuracy for the given prediction. We calculate this because a model's confidence is not necessarily equal to the probability of it being correct. More info [here](https://towardsdatascience.com/a-comprehensive-guide-on-model-calibration-part-1-of-4-73466eb5e09a/).                                                                                                               |
 | `validator_model_id`                        | String | The HuggingFace model id for the validator model used to make the prediction.                                                 |
 | `validator_training_date`                        | String | A standard MM-DD-YYYY date indicating when the validator model was trained.                                                 |
@@ -96,9 +97,18 @@ Responses also include a `Server-Timing` header with how long each step took in 
 The fields returned in the response are conditional on the `label_type` due to model availability.
 
 -   **Tag-related fields** (`tag_scores`, `tags`, `tags_not_present`, `tagger_model_id`, `tagger_training_date`, `tagger_revision`) are returned for: `["crosswalk", "curbramp", "obstacle", "surfaceproblem"]`.
--   **Validation-related fields** (`validation_result`, `validation_score`, `validation_estimated_accuracy`, `validator_model_id`, `validator_training_date`, `validator_revision`) are returned for: `["crosswalk", "curbramp", "obstacle", "surfaceproblem", "nocurbramp"]`.
+-   **Validation-related fields** (`validation_result`, `validation_score`, `validation_map_score`, `validation_estimated_accuracy`, `validator_model_id`, `validator_training_date`, `validator_revision`) are returned for: `["crosswalk", "curbramp", "obstacle", "surfaceproblem", "nocurbramp"]`.
 
 If a `label_type` is submitted that does not support a particular analysis, the corresponding fields will be omitted from the JSON response.
+
+##### Repeating the accuracy lookup
+
+`validation_estimated_accuracy` is the value of the highest threshold in `accuracy_mappings/{label_type}.json` (under the `validation_result`) that is at or below `validation_map_score`. Looking it up with `validation_score` can give another answer, because the maps have a step at exactly 1.0, which the float32 score reaches much earlier.
+
+If you stored `validation_score` but not `validation_map_score`, the stored `validation_estimated_accuracy` is the record of the lookup. To look the score up in another map:
+
+-   Before API 1.2.3, `validation_score` is itself the lookup score.
+-   From API 1.2.3 on, use `1.0 if 1 - score <= 2**-24 else float32(score)`. Rounding to float32 alone is wrong for scores from about 0.99999994 to 0.99999997: they were looked up as 1.0 but round to the value below it. This rule can still be one float32 step off, so a score right at one of a map's thresholds may read the neighbouring row.
 
 ##### Error Responses
 

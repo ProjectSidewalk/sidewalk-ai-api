@@ -27,10 +27,14 @@ MAPS = {t: json.load(open(os.path.join(REPO_ROOT, "accuracy_mappings", f"{t}.jso
         for t in ("crosswalk", "curbramp", "nocurbramp", "obstacle", "surfaceproblem")}
 
 
-def good_response(label_type="curbramp", score=0.99995, result="correct"):
+def good_response(label_type="curbramp", score=0.99995, result="correct", map_score=None):
+    """A sound response. ``map_score`` defaults to ``score``, or to 1.0 where the float32 softmax saturates."""
+    if map_score is None:
+        map_score = 1.0 if 1 - score <= 2**-24 else score
     resp = {"label_type": label_type, "api_version": "1.2.0", "image_source": "cache", "tilt_applied": False,
             "coord_frame": "level", "validation_result": result, "validation_score": score,
-            "validation_estimated_accuracy": ps.lookup_accuracy(MAPS[label_type][result], score),
+            "validation_map_score": map_score,
+            "validation_estimated_accuracy": ps.lookup_accuracy(MAPS[label_type][result], map_score),
             "validator_model_id": f"sidewalk-validator-ai-{label_type}", "validator_training_date": "10-21-2026",
             "validator_revision": model_map.MODEL_MAP["validator_models"][label_type]["revision"]}
     if label_type in ps.TAGGER_LABEL_TYPES:
@@ -56,6 +60,12 @@ def test_good_responses_pass():
     ("validation_result", "unsure", "validation_result ="),
     ("validation_score", 1.5, "validation_score ="),
     ("validation_score", True, "is bool"),
+    ("validation_score", 1e39, "validation_score ="),                  # beyond float32: reported, not a crash
+    pytest.param("validation_score", 10**400, "validation_score =", id="an-integer-beyond-float64"),
+    ("validation_map_score", 1e39, "validation_map_score ="),
+    ("validation_map_score", float("nan"), "validation_map_score ="),
+    ("validation_map_score", "0.99995", "validation_map_score is str"),
+    ("validation_map_score", 0.9999, "not the float32 softmax"),
     ("label_type", "crosswalk", "expected curbramp"),
 ])
 def test_bad_fields_are_reported(field, value, what):
@@ -69,7 +79,9 @@ def test_missing_fields_are_reported():
     resp = good_response()
     del resp["tags"]
     del resp["validation_estimated_accuracy"]
+    del resp["validation_map_score"]                                 # as an instance older than API 1.2.3 answers
     problems = ps.check_response(resp, "curbramp", MAPS)
+    assert "missing validation_map_score" in problems
     assert "missing tags" in problems and "missing validation_estimated_accuracy" in problems
 
 
@@ -86,6 +98,79 @@ def test_lookup_is_the_floor_not_the_ceiling():
     maps["curbramp"] = {"correct": table, "incorrect": table}
     problems = ps.check_response(resp, "curbramp", maps)
     assert any("this checkout's map gives 0.5" in p for p in problems), problems
+
+
+BELOW_ONE = 1 - 2**-24                                                 # the float32 value just under 1.0
+
+
+@pytest.mark.parametrize("score", [0.9999999586006244, 0.99999999, 1.0])   # the first is a logit margin of 17
+def test_a_saturated_score_reads_only_the_maps_last_row(score):
+    """The float32 softmax of these is exactly 1.0. An instance that looks up the float64 score, or that score rounded
+    to float32 (0.99999994 for the first), serves the row below, which costs an Obstacle "correct" its vote."""
+    top, below = (MAPS["obstacle"]["correct"][k] for k in ("1.0", "0.999999"))
+    assert top >= 0.92 > below
+    assert ps.check_response(good_response("obstacle", score, map_score=1.0), "obstacle", MAPS) == []
+    wrong_row = good_response("obstacle", score, map_score=1.0)
+    wrong_row["validation_estimated_accuracy"] = below
+    assert any(f"map gives {top}" in p for p in ps.check_response(wrong_row, "obstacle", MAPS))
+    rounded = good_response("obstacle", score, map_score=BELOW_ONE)    # consistent with itself, but not float32 softmax
+    assert rounded["validation_estimated_accuracy"] == below
+    problems = ps.check_response(rounded, "obstacle", MAPS)
+    assert len(problems) == 1 and "not the float32 softmax" in problems[0]
+
+
+def test_the_two_scores_may_differ_by_two_float32_steps_and_no_more():
+    score = 0.75
+    for steps, ok in ((0, True), (2, True), (-2, True), (3, False), (-3, False), (16, False)):
+        resp = good_response("obstacle", score, map_score=score + steps * 2**-24)
+        assert (ps.check_response(resp, "obstacle", MAPS) == []) == ok, steps
+    # Just short of saturation (1 - score is 1.5 float32 steps), 1.0 is close enough but is not what float32 gives.
+    score = 1 - 1.5 * 2**-24
+    assert ps.check_response(good_response("obstacle", score, map_score=BELOW_ONE), "obstacle", MAPS) == []
+    problems = ps.check_response(good_response("obstacle", score, map_score=1.0), "obstacle", MAPS)
+    assert len(problems) == 1 and "not the float32 softmax" in problems[0]
+
+
+@pytest.mark.parametrize("short_of_one, map_score, ok", [
+    (1 + 8.4e-7, 1.0, True),                                           # about the most seen in 96 million samples
+    (1 + 5e-6, 1.0, True),
+    (1 + 2e-5, 1.0, False),
+    (1 - 5e-6, BELOW_ONE, True),
+    (1 - 2e-5, BELOW_ONE, False),
+])
+def test_the_switch_to_one_has_room_for_float32_rounding(short_of_one, map_score, ok):
+    resp = good_response("obstacle", 1 - short_of_one * 2**-24, map_score=map_score)
+    assert (ps.check_response(resp, "obstacle", MAPS) == []) == ok
+
+
+def test_a_correct_answer_right_at_the_switch_passes():
+    """Logits -6.635531902313232 and 10: float32 rounds their difference up, so its softmax is 1.0 a little early."""
+    torch = pytest.importorskip("torch")
+    logits = torch.tensor([[-6.635531902313232, 10.0]])
+    score, map_score = (torch.softmax(x, dim=-1)[0, 1].item() for x in (logits.double(), logits))
+    assert map_score == 1.0 and 1 - score > 2**-24
+    assert ps.check_response(good_response("obstacle", score, map_score=map_score), "obstacle", MAPS) == []
+
+
+def test_the_map_check_needs_only_a_sound_lookup_score():
+    """It runs without validation_score, and says nothing about the map when the lookup score or accuracy is unusable."""
+    resp = good_response()
+    resp["validation_estimated_accuracy"] = 0.5
+    del resp["validation_score"]
+    problems = ps.check_response(resp, "curbramp", MAPS)
+    assert len(problems) == 2 and "missing validation_score" in problems
+    assert any("this checkout's map gives" in p for p in problems)
+    for changes, expected in (({"validation_map_score": float("nan")}, "validation_map_score = nan"),
+                              ({"validation_estimated_accuracy": float("nan")}, "validation_estimated_accuracy = nan"),
+                              ({"validation_map_score": None}, "validation_map_score is NoneType")):
+        problems = ps.check_response({**good_response(), **changes}, "curbramp", MAPS)
+        assert len(problems) == 1 and expected in problems[0], problems
+
+
+def test_the_accuracy_must_be_the_maps_exactly():
+    resp = good_response()
+    resp["validation_estimated_accuracy"] += 1e-10
+    assert any("this checkout's map gives" in p for p in ps.check_response(resp, "curbramp", MAPS))
 
 
 def rows_for(revision, label_types=("curbramp", "crosswalk")):
