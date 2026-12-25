@@ -3,6 +3,7 @@ answered with a verdict. The website casts a vote from validation_result and val
 more) and suggests what is in `tags`, so a mix-up between label types or fields here is a wrong vote in a live city.
 
 The models and the panorama are stand-ins, and every model answers something else (test_app.py's stand-ins all agree)."""
+import io
 import json
 import math
 import os
@@ -190,8 +191,10 @@ def test_the_crop_is_6100_px_over_the_depth_but_stays_in_the_view(api, size, use
     api.depth.metres = 6100 / size
     assert api.post().status_code == 200
     (view,) = api.depth.images
-    assert np.array_equal(np.asarray(api.taggers["curbramp"].images[0]), rgb_crop(view, used))
-    assert api.validators["curbramp"].images[0].size == (640, 640)
+    crop, webp = rgb_crop(view, used), io.BytesIO()
+    assert np.array_equal(np.asarray(api.taggers["curbramp"].images[0]), crop)
+    Image.fromarray(crop).save(webp, "WEBP", quality=95)   # the validators were trained on crops saved like this
+    assert np.array_equal(np.asarray(api.validators["curbramp"].images[0]), np.asarray(Image.open(webp).convert("RGB")))
 
 
 def test_the_depth_is_read_at_the_label_itself(api, monkeypatch):
@@ -252,8 +255,8 @@ def test_the_pose_reaches_the_view_as_sent(api, monkeypatch):
     """Pitch, roll and beta in that order: swapped, a vote is about a spot next to the label."""
     calls, label_view = [], main.label_view
     monkeypatch.setattr(main, "label_view", lambda *a: calls.append(a) or label_view(*a))
-    api.post(x="0.25", y="0.75", camera_pitch="3", camera_roll="-2", tilt_beta="0.5")
-    api.post(x="0.25", y="0.75", camera_pitch="3", camera_roll="-2", tilt_beta="0.5", coord_frame="rig")
+    pose = {"x": "0.25", "y": "0.75", "camera_pitch": "3", "camera_roll": "-2", "tilt_beta": "0.5"}
+    assert api.post(**pose).status_code == 200 and api.post(**pose, coord_frame="rig").status_code == 200
     assert calls == [(0.25, 0.75, 90, VIEW, 3.0, -2.0, 0.5), (0.25, 0.75, 90, VIEW)]
 
 
@@ -292,7 +295,8 @@ def test_where_a_panorama_is_looked_up(api, monkeypatch, pano_id, path):
     monkeypatch.setattr(main, "SCRAPES_DIR", "/panos")
     monkeypatch.setattr(main, "Panorama", lambda *a, **k: asked.append((a, k["cached_image_path"])) or panorama(*a, **k))
     assert api.post(panorama_id=pano_id, city="chicago-il").status_code == 200
-    assert asked == [((pano_id,), path)]
+    ((args, asked_path),) = asked
+    assert args == (pano_id,) and (asked_path and asked_path.replace(os.sep, "/")) == path
 
 
 # --- loading the models ---------------------------------------------------------------------------------------------
@@ -377,7 +381,7 @@ def test_the_validator_loads_its_pinned_files_and_feeds_them_the_crop(monkeypatc
 
     class Batch(dict):
         def to(self, device):
-            devices.append(device)
+            devices.append(("crop", device))
             return self
 
     class ProcessorPil:
@@ -390,7 +394,7 @@ def test_the_validator_loads_its_pinned_files_and_feeds_them_the_crop(monkeypatc
         config = types.SimpleNamespace(id2label={0: "correct", 1: "incorrect"})
 
         def to(self, device):
-            devices.append(device)
+            devices.append(("model", device))
             return self
 
         def __call__(self, pixel_values):
@@ -410,9 +414,9 @@ def test_the_validator_loads_its_pinned_files_and_feeds_them_the_crop(monkeypatc
 
     verdict, score, _ = module.ImageValidator("obstacle").validate(crop)
     assert verdict == "incorrect" and score == pytest.approx(1 / (1 + math.exp(-3)))
-    assert seen == [(crop, "pt"), "the crop's tensor"] and devices == [device] * 2
+    assert seen == [(crop, "pt"), "the crop's tensor"] and devices == [("model", device), ("crop", device)]
     (processor_repo, processor), (model_repo, model) = loads
     entry = MODEL_MAP["validator_models"]["obstacle"]
-    assert processor_repo == model_repo and model_repo.endswith(f"/{entry['model_id']}/{entry['revision']}")
+    assert processor_repo == model_repo and model_repo.replace(os.sep, "/").endswith(f"/{entry['model_id']}/{entry['revision']}")
     assert processor["backend"] == "pil"             # torchvision's resize gives other scores
     assert model["dtype"] is torch.float32

@@ -3,6 +3,7 @@
 the threshold values that ship, only on how they are used and on the two JSON files fitting together."""
 import json
 import math
+import os
 
 import numpy as np
 import pytest
@@ -73,7 +74,7 @@ def test_each_score_goes_to_its_own_tag(make_tagger, label_type, wrapped):
     tagger = make_tagger(label_type, logits, wrapped)
     assert not tagger.classifier.training
     entry = MODEL_MAP["tagger_models"][label_type]
-    assert make_tagger.paths[0].endswith(f"/{entry['repo']}/{entry['revision']}/{entry['model_id']}.pth")
+    assert make_tagger.paths[0].replace(os.sep, "/").endswith(f"/{entry['repo']}/{entry['revision']}/{entry['model_id']}.pth")
     _, _, scores = tagger.inference(CROP)
     expected = {name: 1 / (1 + math.exp(-x)) for name, x in zip(NAMES[label_type], logits) if name != "NULL"}
     assert scores == pytest.approx(expected, abs=1e-6)
@@ -139,6 +140,8 @@ def test_the_padding_of_an_odd_remainder():
     padded = np.asarray(tagger_module.ResizeAndPad((9, 28), 14)(white))[..., 0]
     assert padded.shape == (14, 28)                      # 9 rows need 5 more: 2 above, 3 below; 28 columns need none
     assert np.flatnonzero(padded[:, 0]).tolist() == list(range(2, 11))
+    padded = np.asarray(tagger_module.ResizeAndPad((28, 9), 14)(white))[..., 0]
+    assert padded.shape == (28, 14) and np.flatnonzero(padded[0]).tolist() == list(range(2, 11))
 
 
 def test_the_tag_files_fit_together():
@@ -156,7 +159,7 @@ def test_the_tag_files_fit_together():
 
 def test_the_places_the_networks_were_trained_with():
     """mappings.json names the outputs of trained weights by their order, so moving a line renames the tags. Pinned
-    here: the unused places, and the place of every tag the API can suggest."""
+    here: the unused places, and the place of every tag with a threshold, which the API can suggest or deny."""
     assert {t: (len(names), [i for i, name in enumerate(names) if name == "NULL"]) for t, names in NAMES.items()} == {
         "crosswalk": (10, [3, 4, 7]), "curbramp": (10, [4, 9]), "obstacle": (20, [2, 6, 13]), "surfaceproblem": (13, [9])}
     places = {"curbramp": {"missing tactile warning": 0},
@@ -165,5 +168,5 @@ def test_the_places_the_networks_were_trained_with():
     for label_type, tags in places.items():
         assert {tag: NAMES[label_type].index(tag) for tag in tags} == tags
     for label_type, tags in THRESHOLDS.items():
-        suggested = {tag for tag, limits in tags.items() if limits["present"] is not None}
-        assert suggested <= set(places.get(label_type, {})), label_type
+        used = {tag for tag, limits in tags.items() if limits["present"] is not None or limits["absent"] is not None}
+        assert used <= set(places.get(label_type, {})), label_type

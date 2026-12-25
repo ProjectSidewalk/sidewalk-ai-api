@@ -1,6 +1,7 @@
 """What is asked of Google's tile server, and how patiently, and how the end of a store file is found. test_panorama.py
 covers what is made of the answers and the files."""
 import io
+import socket
 import types
 from urllib.parse import parse_qs, urlsplit
 
@@ -22,6 +23,22 @@ def answer(tile, status=200, form="PNG"):
 
 TILE = np.random.default_rng(0).integers(0, 256, (512, 512, 3), dtype=np.uint8)
 BLACK = np.zeros_like(TILE)
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    """No test here reaches the network, whatever the code asks with. The code catches the error and tries again, so an
+    attempt is also reported at the end."""
+    tried = []
+
+    def refuse(*args, **kwargs):
+        tried.append(args)
+        raise AssertionError(f"a test tried to reach the network: {args}")
+    monkeypatch.setattr(requests.Session, "request", refuse)
+    for owner, name in [(socket, "getaddrinfo"), (socket.socket, "connect"), (socket.socket, "connect_ex")]:
+        monkeypatch.setattr(owner, name, refuse)
+    yield
+    assert tried == []
 
 
 @pytest.fixture
@@ -130,8 +147,9 @@ def test_a_refusal_after_the_first_tile_is_not_a_missing_panorama(google):
     assert Panorama("p").failure == "unavailable" and len(google.asked) == 2
 
 
-def test_the_session_is_the_same_for_every_tile_and_keeps_no_cookies(monkeypatch):
-    """A session per tile would open a connection per tile, which took twice as long."""
+def test_the_session_is_the_same_for_every_tile_and_keeps_no_cookies(google, monkeypatch):
+    """A session per tile would open a connection per tile, which took twice as long. ``google`` only stops the
+    clock here: the session is the real one."""
     sessions, tile = [], answer(TILE)
     monkeypatch.setattr(requests.Session, "request", lambda self, *a, **k: sessions.append(self) or tile)
     Panorama("p")
