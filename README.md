@@ -95,7 +95,7 @@ Last checked against the server 2026-10-26. Nothing here is secret; the key neve
   CI job or cron**: merging to `main` deploys nothing until someone runs the steps below on the server.
 - **Docker is rootless and per account.** There is no system Docker daemon; each account runs its own, so
   `docker ps` shows only your containers and **production belongs to whichever account started it**. Only that
-  account (or root) can stop it. It survives a reboot via `--restart unless-stopped` plus `loginctl enable-linger`.
+  account (or root) can stop it. It should survive a reboot: see "After a reboot" below.
   The NVIDIA runtime is already set up for rootless use, so `--gpus all` works without root.
 - **First-time setup** (once per account).
   1. Ask CSE IT (`support@cs.washington.edu`) for subordinate uid/gid ranges in `/etc/subuid` and `/etc/subgid`.
@@ -125,13 +125,34 @@ Last checked against the server 2026-10-26. Nothing here is secret; the key neve
      branches, so the production clone stays on `main`.
   6. Put the API key in `~/.sidewalk-ai-api.env` (`chmod 600`). It is the website stages' `SIDEWALK_AI_API_KEY`, so
      to change it, change both at the same time. Get it from the current deployer in person, never by chat or ticket.
+  7. Run `./docker_build.sh && ./docker_start.sh`, wait for the models to load, and check that
+     `curl http://127.0.0.1:60654/health` says `"status": "ok"`. Only then `crontab -e` and add the line from
+     the top of `docker_watch.sh`, with your clone's path (until then, `./docker_start.sh` warns that it is missing).
+     If `/health` says `pano store missing` while the folder is there, the container can't list the folder: fix that
+     first, or the watch will restart production once an hour.
+- **After a reboot.** Docker tries to start the container once, when its daemon starts, and doesn't try again if the
+  GPU driver or the panorama folder wasn't there yet. `docker_watch.sh`, run every 5 minutes by cron, starts Docker and
+  the container when they are down, waits while the panorama folder is missing, and restarts a container that
+  can't see that folder, at most once an hour (so if the folder drops out twice within an hour, the second restart
+  waits). It can't help if lingering is off (step 4), and says so. Its messages:
+  `journalctl -t sidewalk-ai-api-watch`. To check from anywhere:
+  `curl https://sidewalk-ai-api.cs.washington.edu/health`. **To keep production down on purpose**, run
+  `docker update --restart=no sidewalk-ai-api` before `docker stop`; `./docker_start.sh` undoes that. With any restart
+  setting but `unless-stopped`, the watch leaves the container alone and says nothing, even when it is down.
+  While the panorama folder is missing, `./docker_start.sh` refuses too, on purpose: the API stays down until it is back.
+- **After a system update**, check that `crontab -l` still has the `docker_watch.sh` line and that
+  `loginctl show-user $(id -un) -p Linger` says `yes`. If the cron line is gone, the watch no longer runs and nothing is
+  logged; only `./docker_start.sh` warns about it, at the next deploy.
+- **Handing production to another account.** The old account first removes its cron line, then its container
+  (`docker rm -f sidewalk-ai-api`). Otherwise its watch keeps starting the old container and competes for the port.
 - **Testing a branch first.** In the dev clone, `./docker_build.sh dev && ./docker_start.sh dev` runs a second
   instance beside production (another ~9-10 GB of VRAM; check `nvidia-smi`). `python3 regression/compare.py` then
   sends a fixed set of labels to both and reports every output that changed (its docstring explains the results).
   Remove it with `docker rm -f sidewalk-ai-api-dev`.
 - **Deploying.** In the production clone, on `main`: `git fetch`, then `git log --oneline HEAD..origin/main` to check
   the incoming commits are ones you expect (the build runs whatever you check out), then `git pull`. To deploy a tag
-  instead: `git fetch --tags`, `git log --oneline HEAD..<tag>`, `git checkout <tag>`. Either way, then
+  instead: `git fetch --tags`, `git log --oneline HEAD..<tag>`, `git checkout <tag>` (one from before
+  `docker_watch.sh` existed also turns the watch off). Either way, then
   `./docker_build.sh`, `./docker_start.sh`. Expect a minute or two of 502s while the models load. Check
   `docker logs -f sidewalk-ai-api`. Every response, and every `label_ai_assessment` row on the website, carries
   `api_version` and the model revisions, so the database shows what is live.
@@ -160,7 +181,7 @@ The sample response below is from API 1.0.4 and the 2025-08 validators; the vers
 Please note that `tag_scores` and `tags` will not be returned if the `label_type` does not match the following:
 `["crosswalk", "curbramp", "obstacle", "surfaceproblem"]`
 
-Likewise, `validation_result`, `validation_score`, and `validation_estimated_accuracy` will not be returned if the `label_type` does not match the following:
+Likewise, `validation_result`, `validation_score`, `validation_map_score`, and `validation_estimated_accuracy` will not be returned if the `label_type` does not match the following:
 `["crosswalk", "curbramp", "obstacle", "surfaceproblem", "nocurbramp"]`
 
 This is because we do not have models for other label types yet.

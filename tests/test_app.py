@@ -9,6 +9,7 @@ import importlib
 import inspect
 import io
 import json
+import math
 import re
 import runpy
 import sys
@@ -56,7 +57,7 @@ class StubValidator:
 
     def validate(self, image):
         self.images.append(image)
-        return "correct", 0.97
+        return "correct", 0.97, 0.9700000286102295                   # the second is float32(0.97)
 
 
 class StubTagger:
@@ -81,9 +82,9 @@ def app_with(monkeypatch):
     depth.validator, depth.tagger = validator, tagger  # so tests can reach the crops through the depth stub
     state = {"image": np.zeros((PANO_H, PANO_W, 3), dtype=np.uint8)}
 
-    def fake_panorama(pano_id, cached_image_path=None):
+    def fake_panorama(pano_id, cached_image_path=None, recorded_size=None):
         pano = Panorama.__new__(Panorama)
-        pano.pano_id, pano.panorama_image, pano.image_source, pano.zoom = pano_id, state["image"], "cache", None
+        pano.pano_id, pano.panorama_image, pano.image_source, pano.failure = pano_id, state["image"], "cache", None
         return pano
 
     monkeypatch.setattr(main, "Panorama", fake_panorama)
@@ -158,7 +159,7 @@ def pano_requests(app_with, monkeypatch):
     paths = []
     fake_panorama = main.Panorama
 
-    def recording_panorama(pano_id, cached_image_path=None):
+    def recording_panorama(pano_id, cached_image_path=None, recorded_size=None):
         paths.append(cached_image_path)
         return fake_panorama(pano_id, cached_image_path)
 
@@ -203,6 +204,37 @@ def test_no_city_means_no_cache_lookup(pano_requests):
     client, _, paths = pano_requests
     assert post(client).status_code == 200 and post(client, city="").status_code == 200
     assert paths == [None, None]
+
+
+@pytest.mark.parametrize("failure, status, message", [
+    ("missing", 502, "Failed to fetch panorama"),             # the website never tries the label again
+    ("unavailable", 503, "Panorama temporarily unavailable"),  # the website tries it again another night
+])
+def test_no_usable_panorama_is_an_error_and_never_a_vote(app_with, monkeypatch, failure, status, message):
+    client, depth, _ = app_with
+    monkeypatch.setattr(main, "Panorama", lambda *a, **k: types.SimpleNamespace(
+        panorama_image=None, image_source=None, failure=failure))
+    r = post(client)
+    assert (r.status_code, r.get_json()) == (status, {"error": message})
+    assert depth.images == [] and depth.validator.images == []
+
+
+@pytest.mark.parametrize("fields, expected", [
+    ({"pano_width": 16384, "pano_height": 8192}, (16384, 8192)), ({}, None), ({"pano_width": 16384}, None),
+    ({"pano_width": "", "pano_height": "nan"}, None), ({"pano_width": "nan", "pano_height": 8192}, None),
+    ({"pano_width": 8192, "pano_height": 16384}, None), ({"pano_width": 1.5, "pano_height": 1}, None)])  # not 2:1
+def test_the_recorded_size_reaches_the_panorama(app_with, monkeypatch, fields, expected):
+    client, _, _ = app_with
+    fake, sizes = main.Panorama, []
+    monkeypatch.setattr(main, "Panorama", lambda pano_id, cached_image_path, recorded_size:
+                        sizes.append(recorded_size) or fake(pano_id))
+    assert post(client, **fields).status_code == 200
+    assert sizes == [expected]
+
+
+@pytest.mark.parametrize("fields", [{"pano_width": 0}, {"pano_height": "tall"}])
+def test_a_bad_recorded_size_is_400(app_with, fields):
+    assert post(app_with[0], **fields).status_code == 400
 
 
 def test_oversized_body_is_a_json_413(app_with):
@@ -561,6 +593,105 @@ def test_image_validator_loads_the_model_without_hub_kernels(monkeypatch, model_
     assert [repo for repo, _ in loads] == [f"projectsidewalk/{entry['model_id']}"]
     assert loads[0][1]["use_kernels"] is False
     assert loads[0][1]["revision"] == entry["revision"]
+
+
+@pytest.fixture
+def validator_with(monkeypatch):
+    """Returns make(logits): the real ImageValidator around a stand-in model that always answers with those logits."""
+    monkeypatch.setitem(sys.modules, "transformers",
+                        types.SimpleNamespace(AutoImageProcessor=None, AutoModelForImageClassification=None))
+    sys.modules.pop("sidewalk_ai_api.validator", None)
+    validator = importlib.import_module("sidewalk_ai_api.validator")
+
+    def make(logits):
+        v = validator.ImageValidator.__new__(validator.ImageValidator)
+        v.image_processor = lambda image, return_tensors: types.SimpleNamespace(to=lambda device: {})
+        v.model = lambda **inputs: types.SimpleNamespace(logits=logits)
+        v.model.config = types.SimpleNamespace(id2label={0: "correct", 1: "incorrect"})
+        return v
+
+    yield make
+    sys.modules.pop("sidewalk_ai_api.validator", None)
+
+
+def answer_of_1_2_2(logits):
+    """(verdict, confidence) by the code of API 1.2.2, which served one float32 score and looked the map up with it."""
+    probabilities = main.torch.nn.functional.softmax(logits, dim=-1)
+    predicted_label = logits.argmax(-1).item()
+    return {0: "correct", 1: "incorrect"}[predicted_label], probabilities[0, predicted_label].item()
+
+
+def accuracy_of_1_2_2(label_type, verdict, confidence):
+    accuracy = 0
+    for threshold, acc in main.accuracy_mappings[label_type][verdict].items():
+        if float(threshold) <= confidence:
+            accuracy = acc
+    return accuracy
+
+
+def margins_to_sweep(n):
+    """``n`` logit margins from 0 to 45, and ``n`` more over 16.6 to 17.4: between 16.64 and 17.33 the float32 softmax
+    is 1.0 but the float64 one rounds to the value below."""
+    return np.concatenate([np.linspace(0, 45, n), np.linspace(16.6, 17.4, n)]).tolist()
+
+
+def test_validator_score_keeps_apart_what_float32_rounds_to_one(validator_with):
+    """Logit margins of 17, 20 and 25 are all exactly 1.0 in float32. `score` ranks them; `map_score` stays 1.0."""
+    answers = {m: validator_with(main.torch.tensor([[0.0, m]])).validate(None) for m in (0.5, 5.0, 17.0, 20.0, 25.0)}
+    for margin, (verdict, score, map_score) in answers.items():
+        assert verdict == "incorrect"
+        assert score == pytest.approx(1 / (1 + math.exp(-margin)), abs=1e-15)
+        assert map_score == pytest.approx(score, abs=1e-6)
+    assert answers[17.0][1] < answers[20.0][1] < answers[25.0][1] < 1.0
+    assert answers[17.0][2] == answers[20.0][2] == answers[25.0][2] == 1.0
+    assert np.float32(answers[17.0][1]) < 1.0                        # so rounding the score is not the same thing
+    assert validator_with(main.torch.tensor([[0.0, -3.0]])).validate(None)[0] == "correct"
+
+
+def test_map_score_is_bit_for_bit_the_old_confidence(validator_with):
+    """The verdict and the lookup score are exactly API 1.2.2's at every margin, so no accuracy or vote can move."""
+    in_band = 0
+    offsets = np.random.default_rng(0).normal(0, 5, 4000)
+    for margin, offset in zip(margins_to_sweep(2000), offsets):
+        for logits in ([offset, offset + margin], [offset + margin, offset]):
+            logits = main.torch.tensor([logits], dtype=main.torch.float32)
+            verdict, score, map_score = validator_with(logits).validate(None)
+            old_verdict, old_confidence = answer_of_1_2_2(logits)
+            assert (verdict, map_score.hex()) == (old_verdict, old_confidence.hex()), logits
+            assert abs(score - map_score) <= 2**-23                 # what regression/parity_smoke.py allows
+            in_band += map_score == 1.0 and float(np.float32(score)) < 1.0
+    assert in_band > 1000                                            # the sweep did cross the band
+
+
+@pytest.mark.parametrize("label_type", main.VALIDATOR_LABEL_TYPES)
+def test_no_verdict_accuracy_or_vote_changed(app_with, validator_with, monkeypatch, label_type):
+    """The same comparison through /process, for every served map: the response's verdict, lookup score, accuracy and
+    vote (accuracy at or over the website's gate) are what API 1.2.2 returned for the same logits."""
+    client, depth, _ = app_with
+    votes = set()
+    for margin in margins_to_sweep(12):
+        for logits in ([0.0, margin], [margin, 0.0]):
+            logits = main.torch.tensor([logits])
+            monkeypatch.setattr(depth.validator, "validate", validator_with(logits).validate)
+            body = post(client, label_type=label_type).get_json()
+            verdict, confidence = answer_of_1_2_2(logits)
+            accuracy = accuracy_of_1_2_2(label_type, verdict, confidence)
+            assert body["validation_result"] == verdict
+            assert body["validation_map_score"].hex() == confidence.hex()
+            assert body["validation_estimated_accuracy"] == accuracy
+            votes.add(body["validation_estimated_accuracy"] >= 0.92)
+    assert votes == {True, False}
+
+
+def test_the_accuracy_is_looked_up_in_float32(app_with, monkeypatch):
+    """An Obstacle "correct" clears the website's gate only in the map's 1.0 row, so a float64 lookup would lose it."""
+    client, depth, _ = app_with
+    monkeypatch.setattr(depth.validator, "validate", lambda image: ("correct", 0.99999999, 1.0))
+    body = post(client, label_type="obstacle").get_json()
+    table = main.accuracy_mappings["obstacle"]["correct"]
+    assert body["validation_score"] == 0.99999999
+    assert body["validation_map_score"] == 1.0
+    assert body["validation_estimated_accuracy"] == table["1.0"] >= 0.92 > table["0.999999"]
 
 
 def test_download_hf_models_refuses_a_placeholder_before_downloading(monkeypatch):
