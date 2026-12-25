@@ -75,6 +75,13 @@ def test_bad_fields_are_reported(field, value, what):
     assert any(what in p for p in problems), problems
 
 
+def test_a_model_only_we_hold_passes(monkeypatch):
+    """Its revision is a manifest hash, 64 characters instead of a HuggingFace commit's 40."""
+    for kind in ("validator_models", "tagger_models"):
+        monkeypatch.setitem(model_map.MODEL_MAP[kind]["curbramp"], "revision", "c" * 64)
+    assert ps.check_response(good_response(), "curbramp", MAPS) == []
+
+
 def test_missing_fields_are_reported():
     resp = good_response()
     del resp["tags"]
