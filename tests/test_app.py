@@ -977,7 +977,7 @@ def test_download_hf_models_checks_every_map_before_any_weights(monkeypatch, tmp
     assert all(c[0] == "snapshot_download" and c[2] == [model_map.HUB_ACCURACY_MAP] for c in calls)
 
 
-def test_live_hub_check_script(fake_hub, capsys):
+def test_live_hub_check_script(fake_hub, monkeypatch, capsys):
     """regression/check_hub_maps.py (run by hand against the real hub) passes on the committed set and names a
     validator whose hub map is not what MODEL_MAP, the map file and the record say; here against the stand-in hub."""
     with pytest.raises(SystemExit) as done:
@@ -987,6 +987,10 @@ def test_live_hub_check_script(fake_hub, capsys):
     with pytest.raises(SystemExit) as done:
         runpy.run_path("regression/check_hub_maps.py", run_name="__main__")
     assert done.value.code == 1 and "FAIL obstacle" in capsys.readouterr().err
+    monkeypatch.setitem(model_map.MODEL_MAP, "validator_models", {})  # checking nothing is not a pass
+    with pytest.raises(SystemExit) as done:
+        runpy.run_path("regression/check_hub_maps.py", run_name="__main__")
+    assert done.value.code == 1 and "no validators" in capsys.readouterr().err
 
 
 def test_load_models_runs_the_map_check_first(monkeypatch):
