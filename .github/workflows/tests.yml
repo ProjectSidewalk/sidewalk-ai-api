@@ -20,8 +20,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"   # the base image's (see CLAUDE.md, Dependencies)
       # The served versions of what the tests import, read from requirements.txt so the two can't drift. torch comes from
@@ -34,7 +36,7 @@ jobs:
           pip install pytest "$(pin numpy)" "$(pin pillow)" "$(pin flask)" "$(pin requests)"
           # --no-deps as in the Dockerfile: opencv-python 4.12 declares numpy<2.3 but runs with the newer pin.
           pip install --no-deps "$(pin opencv-python)" "$(pin sidewalk-panorama-tools)"
-      - run: python -m pytest -q
+      - run: python -m pytest -q -rs
 
   # Each validator revision in model_map.py must be published with the accuracy map this repo serves for it. The unit
   # tests check that against a committed record; this asks HuggingFace (five 11 KB files, no weights, no token).
@@ -42,8 +44,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
       - run: pip install "$(grep -E '^huggingface.hub==' requirements.txt)"
