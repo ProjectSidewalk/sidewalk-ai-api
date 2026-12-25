@@ -3,7 +3,6 @@
 the threshold values that ship, only on how they are used and on the two JSON files fitting together."""
 import json
 import math
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -35,21 +34,14 @@ class Backbone(nn.Module):
 
 
 @pytest.fixture
-def make_tagger(monkeypatch, tmp_path):
+def make_tagger(monkeypatch):
     """make(label_type, logits, wrapped) -> the real ImageTagger, its checkpoint giving class i ``logits[i]``, or
-    with nothing in it (None). The checkpoint path it asked for is in ``make.paths``, the HuggingFace revisions in ``make.revisions``."""
+    with nothing in it (None). The checkpoint path it asked for is in ``make.paths``."""
     def vit_base(**kwargs):   # the network the weights were trained in; other numbers would not fit them
         assert kwargs == {"patch_size": 14, "img_size": 526, "init_values": 1.0, "num_register_tokens": 4, "block_chunks": 0}
         return Backbone()
     monkeypatch.setattr(tagger_module, "vit_base", vit_base)
-    paths, revisions = [], []
-
-    def hub(repo, filename, revision=None, **kwargs):
-        revisions.append(revision)
-        return str(tmp_path / repo / filename)
-    # Whichever way the module finds its files: the HuggingFace cache, or a folder of our own (model_store.py).
-    monkeypatch.setattr(tagger_module, "hf_hub_download", hub, raising=False)
-    monkeypatch.setattr(tagger_module, "model_folder", lambda entry, *a: Path(tmp_path) / entry["repo"], raising=False)
+    paths = []
 
     def make(label_type, logits, wrapped=False):
         weights = {}
@@ -65,7 +57,7 @@ def make_tagger(monkeypatch, tmp_path):
             return {"model_state_dict": weights, "epoch": 3} if wrapped else weights
         monkeypatch.setattr(tagger_module.torch, "load", load)
         return tagger_module.ImageTagger(label_type)
-    make.paths, make.revisions = paths, revisions
+    make.paths = paths
     return make
 
 
@@ -80,8 +72,7 @@ def test_each_score_goes_to_its_own_tag(make_tagger, label_type, wrapped):
     tagger = make_tagger(label_type, logits, wrapped)
     assert not tagger.classifier.training
     entry = MODEL_MAP["tagger_models"][label_type]
-    assert make_tagger.paths[0].endswith(f"{entry['repo']}/{entry['model_id']}.pth")
-    assert make_tagger.revisions in ([], [entry["revision"]])
+    assert make_tagger.paths[0].endswith(f"/{entry['repo']}/{entry['revision']}/{entry['model_id']}.pth")
     _, _, scores = tagger.inference(CROP)
     expected = {name: 1 / (1 + math.exp(-x)) for name, x in zip(NAMES[label_type], logits) if name != "NULL"}
     assert scores == pytest.approx(expected, abs=1e-6)

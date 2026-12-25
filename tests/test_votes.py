@@ -306,7 +306,7 @@ def model_classes(monkeypatch):
     for module, name in (("tagger", "ImageTagger"), ("validator", "ImageValidator"),
                          ("depthanything", "DepthAnythingPredictor")):
         monkeypatch.setitem(sys.modules, f"sidewalk_ai_api.{module}", types.SimpleNamespace(**{name: build(module)}))
-    monkeypatch.setattr(main, "verify_models", lambda *a, **k: None, raising=False)   # checks files we don't have here
+    monkeypatch.setattr(main, "verify_models", lambda *a, **k: None)   # checks files we don't have here
     return built
 
 
@@ -367,7 +367,7 @@ def test_one_worker_with_time_for_a_download():
 
 @pytest.mark.parametrize("gpu, device", [(True, "cuda"), (False, "cpu")])
 def test_the_validator_loads_its_pinned_files_and_feeds_them_the_crop(monkeypatch, gpu, device):
-    """The processor and the model come from the label type's own repository, with training's settings, and the model
+    """The processor and the model come from the label type's own folder, with training's settings, and the model
     gets what the processor made of the crop. Both on the GPU: on the CPU by mistake, every label would be slow."""
     loads, seen, devices = [], [], []
     monkeypatch.setattr(torch.cuda, "is_available", lambda: gpu)
@@ -403,13 +403,12 @@ def test_the_validator_loads_its_pinned_files_and_feeds_them_the_crop(monkeypatc
     monkeypatch.delitem(sys.modules, "sidewalk_ai_api.validator", raising=False)
     import sidewalk_ai_api.validator as module
     monkeypatch.delitem(sys.modules, "sidewalk_ai_api.validator")
-    monkeypatch.setattr(module, "model_folder", lambda entry, *a: entry["model_id"], raising=False)   # as in test_tagger.py
 
     verdict, score, _ = module.ImageValidator("obstacle").validate(crop)
     assert verdict == "incorrect" and score == pytest.approx(1 / (1 + math.exp(-3)))
     assert seen == [(crop, "pt"), "the crop's tensor"] and devices == [device] * 2
     (processor_repo, processor), (model_repo, model) = loads
-    assert processor_repo == model_repo and model_repo.endswith(MODEL_MAP["validator_models"]["obstacle"]["model_id"])
+    entry = MODEL_MAP["validator_models"]["obstacle"]
+    assert processor_repo == model_repo and model_repo.endswith(f"/{entry['model_id']}/{entry['revision']}")
     assert processor["backend"] == "pil"             # torchvision's resize gives other scores
     assert model["dtype"] is torch.float32
-    assert processor.get("revision") == model.get("revision")
