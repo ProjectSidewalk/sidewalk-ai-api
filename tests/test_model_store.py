@@ -438,7 +438,7 @@ def test_the_build_ends_by_starting_up_offline():
     load = 'RUN CUDA_VISIBLE_DEVICES= SIDEWALK_ALLOW_CPU=1 python3 -c "import main; main.load_models()"'
     assert lines.count(load) == 1
     assert "ENV HF_HUB_OFFLINE=1" in lines[:lines.index(load)]
-    assert not any(line.startswith(("COPY", "RUN")) for line in lines[lines.index(load) + 1:])
+    assert not any(line.startswith(("COPY", "RUN", "FROM")) for line in lines[lines.index(load) + 1:])
 
 
 def test_what_stays_out_of_the_build():

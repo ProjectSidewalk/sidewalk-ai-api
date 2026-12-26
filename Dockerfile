@@ -1,4 +1,6 @@
-FROM pytorch/pytorch:2.15.0-cuda13.2-cudnn9-runtime
+# Two stages. `app` is the whole image except the check that every model loads; GitHub Actions builds only that far, with
+# an empty models/. ./docker_build.sh builds both.
+FROM pytorch/pytorch:2.15.0-cuda13.2-cudnn9-runtime AS app
 
 WORKDIR /app
 
@@ -29,11 +31,14 @@ ENV MALLOC_MMAP_THRESHOLD_=1073741824 MALLOC_TRIM_THRESHOLD_=4294967296
 # The models load from /app/models. This makes sure transformers never tries to contact HuggingFace.
 ENV HF_HUB_OFFLINE=1
 
+EXPOSE 5000
+
+CMD ["bash", "ignition.sh"]
+
+# The image that gets deployed: the stage above, unchanged, once it has shown that it can start.
+FROM app
+
 # Do what startup does: check every file and accuracy map, then load every model. A bad or missing file fails here,
 # before the image gets the tag that ./docker_start.sh would replace production with. The GPUs are hidden, so this never
 # takes memory on one that production is using.
 RUN CUDA_VISIBLE_DEVICES= SIDEWALK_ALLOW_CPU=1 python3 -c "import main; main.load_models()"
-
-EXPOSE 5000
-
-CMD ["bash", "ignition.sh"]

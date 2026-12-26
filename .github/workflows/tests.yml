@@ -5,7 +5,7 @@ on:
     branches: [main]
   pull_request:
   schedule:
-    - cron: "17 13 * * 1"   # weekly, both jobs: the hub or the runner can change with no commit here
+    - cron: "17 13 * * 1"   # weekly, every job: the hub, the base image or the runner can change with no commit here
   workflow_dispatch:
 
 permissions:
@@ -15,6 +15,9 @@ permissions:
 concurrency:
   group: tests-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"   # the base image's (see CLAUDE.md, Dependencies); the docker-image job checks that
 
 jobs:
   pytest:
@@ -26,7 +29,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
-          python-version: "3.12"   # the base image's (see CLAUDE.md, Dependencies)
+          python-version: ${{ env.PYTHON_VERSION }}
       # The image's packages, installed as the Dockerfile does: all of requirements.txt, --no-deps. torch and torchvision
       # come first, from the CPU index: the same versions without CUDA, which pip then leaves in place.
       - name: Install requirements.txt, with the CPU build of torch
@@ -51,9 +54,57 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: ${{ env.PYTHON_VERSION }}
       - name: Install huggingface-hub, with everything it needs held to requirements.txt
         run: |
           hub=$(bash .github/pin.sh huggingface-hub)
           python -m pip install -c requirements.txt "$hub"
       - run: python regression/check_hub_maps.py
+
+  # The image ./docker_build.sh builds, except that models/ is empty (the weights are 8 GB), so this can't tell whether
+  # the models load. Nothing is pushed or deployed. The layers aren't cached between runs: most of the time goes on
+  # pulling the base image, and a cache would have to be pulled too.
+  docker-image:
+    name: docker-image (no models, no GPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DOCKER_BUILDKIT: "0"   # the server's builder, which has no BuildKit syntax (see CLAUDE.md)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+      - name: Build everything up to loading the models
+        run: |
+          mkdir models
+          docker build --target app -t app .
+      # The imports are what startup needs, some of them inside load_models(). pip replaces the base image's torch if
+      # requirements.txt pins another version, so check that it is still a CUDA build.
+      - name: Check the image's Python, its torch, and that everything startup imports is in it
+        run: |
+          docker run --rm -i -e PYTHON_VERSION app python3 - <<'EOF'
+          import os, sys, torch
+          assert "%d.%d" % sys.version_info[:2] == os.environ["PYTHON_VERSION"], sys.version
+          assert torch.version.cuda, f"torch {torch.__version__} is not a CUDA build"
+          import gunicorn, main
+          import sidewalk_ai_api.depthanything, sidewalk_ai_api.tagger, sidewalk_ai_api.validator
+          print("Python", sys.version, "torch", torch.__version__)
+          EOF
+      - name: Check that the full build stops without the models, and for that reason
+        run: |
+          if docker build . > build.log 2>&1; then
+            echo "The image built with no models in it" >&2
+            exit 1
+          fi
+          tail -n 5 build.log
+          grep -q "RuntimeError: .* is missing or has no SHA256SUMS" build.log
+
+  # Never runs here, and shows as skipped: it needs the weights, a running service and a sample panorama. Run it on the
+  # server (see CLAUDE.md, "Deploy smoke test").
+  parity-smoke:
+    name: parity-smoke (not run, needs the models)
+    if: false
+    runs-on: ubuntu-latest
+    steps:
+      - run: python3 regression/parity_smoke.py
