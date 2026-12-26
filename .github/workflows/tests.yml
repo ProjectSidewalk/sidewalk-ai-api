@@ -88,7 +88,7 @@ jobs:
           base=$(versions "$(sed -n 's/^FROM \(.*\) AS app$/\1/p' Dockerfile)")
           app=$(versions app)
           echo "$base"
-          grep -q '^torch==' <<< "$base"
+          grep -q '^torch==.*+cu' <<< "$base"   # a CUDA build
           diff <(echo "$base") <(echo "$app")
       # The imports are what startup needs, some of them inside load_models().
       - name: Check the image's Python, and that everything startup imports is in it
@@ -108,10 +108,11 @@ jobs:
           tail -n 5 build.log
           grep -q "RuntimeError: .* is missing or has no SHA256SUMS" build.log
       # The image's own start command, as far as it goes without a GPU: gunicorn finds the app, which refuses to run.
+      # --init, so that a server that keeps running stops when the time is up.
       - name: Check that the image starts, and stops because there is no GPU
         run: |
           code=0
-          docker run --rm app > start.log 2>&1 || code=$?
+          timeout 120 docker run --rm --init app > start.log 2>&1 || code=$?
           cat start.log
           [ "$code" -eq 3 ]
           grep -q "No GPU found" start.log
