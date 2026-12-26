@@ -433,12 +433,15 @@ def test_the_image_has_every_file_the_api_reads():
 
 def test_the_build_ends_by_starting_up_offline():
     """The image build does what startup does, once everything is in place and with HuggingFace off, so an image that
-    can't start never gets the tag docker_start.sh uses. With no GPU in sight: production may be using it."""
+    can't start never gets the tag docker_start.sh uses. With no GPU in sight: production may be using it. The load is
+    a stage of its own on top of `app`, which CI builds alone, and docker_build.sh must not stop before it."""
     lines = [line for line in open("Dockerfile").read().splitlines() if line and not line.startswith("#")]
     load = 'RUN CUDA_VISIBLE_DEVICES= SIDEWALK_ALLOW_CPU=1 python3 -c "import main; main.load_models()"'
-    assert lines.count(load) == 1
-    assert "ENV HF_HUB_OFFLINE=1" in lines[:lines.index(load)]
-    assert not any(line.startswith(("COPY", "RUN", "FROM")) for line in lines[lines.index(load) + 1:])
+    assert lines[-2:] == ["FROM app", load]
+    assert lines[0].startswith("FROM ") and lines[0].endswith(" AS app")
+    assert sum(line.startswith("FROM") for line in lines) == 2        # so the setting below is in `app`
+    assert "ENV HF_HUB_OFFLINE=1" in lines
+    assert "--target" not in open("docker_build.sh").read()
 
 
 def test_what_stays_out_of_the_build():
