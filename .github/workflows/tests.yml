@@ -69,7 +69,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      DOCKER_BUILDKIT: "0"   # the server's builder, which has no BuildKit syntax (see CLAUDE.md)
+      # The server's builder, which has no BuildKit syntax (see CLAUDE.md). It is deprecated: when GitHub's runners drop
+      # it, this job fails, and the fix is to delete this line.
+      DOCKER_BUILDKIT: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -79,17 +81,23 @@ jobs:
         run: |
           mkdir models
           docker build --target app -t app .
-      # The imports are what startup needs, some of them inside load_models(). pip replaces the base image's torch if
-      # requirements.txt pins another version, so check that it is still a CUDA build.
-      - name: Check the image's Python, its torch, and that everything startup imports is in it
+      # pip replaces them if requirements.txt pins other versions, without the CUDA libraries that go with the new ones.
+      - name: Check that torch and its CUDA packages are still the base image's
+        run: |
+          versions() { docker run --rm "$1" pip list --format=freeze | grep -iE '^(torch|triton|nvidia|cuda)' | sort; }
+          base=$(versions "$(sed -n 's/^FROM \(.*\) AS app$/\1/p' Dockerfile)")
+          app=$(versions app)
+          echo "$base"
+          grep -q '^torch==' <<< "$base"
+          diff <(echo "$base") <(echo "$app")
+      # The imports are what startup needs, some of them inside load_models().
+      - name: Check the image's Python, and that everything startup imports is in it
         run: |
           docker run --rm -i -e PYTHON_VERSION app python3 - <<'EOF'
-          import os, sys, torch
+          import os, sys
           assert "%d.%d" % sys.version_info[:2] == os.environ["PYTHON_VERSION"], sys.version
-          assert torch.version.cuda, f"torch {torch.__version__} is not a CUDA build"
           import gunicorn, main
           import sidewalk_ai_api.depthanything, sidewalk_ai_api.tagger, sidewalk_ai_api.validator
-          print("Python", sys.version, "torch", torch.__version__)
           EOF
       - name: Check that the full build stops without the models, and for that reason
         run: |
@@ -99,9 +107,17 @@ jobs:
           fi
           tail -n 5 build.log
           grep -q "RuntimeError: .* is missing or has no SHA256SUMS" build.log
+      # The image's own start command, as far as it goes without a GPU: gunicorn finds the app, which refuses to run.
+      - name: Check that the image starts, and stops because there is no GPU
+        run: |
+          code=0
+          docker run --rm app > start.log 2>&1 || code=$?
+          cat start.log
+          [ "$code" -eq 3 ]
+          grep -q "No GPU found" start.log
 
   # Never runs here, and shows as skipped: it needs the weights, a running service and a sample panorama. Run it on the
-  # server (see CLAUDE.md, "Deploy smoke test").
+  # server (see CLAUDE.md, "Deploy smoke test"). Never make it a required check: GitHub counts skipped as passed.
   parity-smoke:
     name: parity-smoke (not run, needs the models)
     if: false
