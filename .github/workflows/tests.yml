@@ -62,8 +62,8 @@ jobs:
       - run: python regression/check_hub_maps.py
 
   # The image ./docker_build.sh builds, except that models/ is empty (the weights are 8 GB), so this can't tell whether
-  # the models load. Nothing is pushed or deployed. The layers aren't cached between runs: most of the time goes on
-  # pulling the base image, and a cache would have to be pulled too.
+  # the models load. Nothing is pushed or deployed. No layers are kept between runs: this builder can only reuse them
+  # from a pushed image, and building from scratch takes about 4 minutes, less than the tests beside it.
   docker-image:
     name: docker-image (no models, no GPU)
     runs-on: ubuntu-latest
